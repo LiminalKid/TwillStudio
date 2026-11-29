@@ -79,8 +79,9 @@ MacroParams macro_params_for(const MacroSettings& s, const ToneSettings& tone, f
 Engine::Engine(int max_voices, int max_synth_voices) : effects_(std::make_unique<Effects>()) {
   max_synth_voices_ = max_synth_voices > 0 && max_synth_voices < max_voices ? max_synth_voices : 0;
   reset_midi_cc();
-  voices_.reserve(size_t(std::max(1, max_voices)));
-  for (int i = 0; i < std::max(1, max_voices); ++i) {
+  max_voices_ = std::max(1, max_voices);
+  voices_.reserve(size_t(max_voices_ + kCutReserve));
+  for (int i = 0; i < max_voices_ + kCutReserve; ++i) {
     voices_.push_back(std::make_unique<Voice>());
     voices_.back()->tone.reset();
   }
@@ -300,11 +301,17 @@ void Engine::apply_command(const Command& c) {
 
 Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
   const bool kit = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit;
-  auto same = [&](const Voice& v) { return v.track == track && (!kit || v.note.pitch == pitch); };
-  // Mono tracks keep one voice, like a mono synth (in a kit: one per drum).
+  auto same = [&](const Voice& v) { return v.track == track && v.cut_left == 0 && (!kit || v.note.pitch == pitch); };
+  const bool synth = t.instrument == InstrumentType::Macro;
+  // Mono tracks keep one note, like a mono synth (in a kit: one per drum). A synth keeps its voice,
+  // for legato and glide (its envelope dips to the new note, Adsr::retrigger); a sample's note is
+  // cut, fading out, and the new one starts on another voice.
   if (t.voices == 1)
     for (auto& v : voices_)
-      if (same(*v)) return v.get();
+      if (same(*v)) {
+        if (synth) return v.get();
+        cut(*v);
+      }
   // At the track's polyphony: take its oldest held note.
   int held = 0;
   Voice* oldest_held = nullptr;
@@ -313,31 +320,56 @@ Engine::Voice* Engine::allocate(int track, const SnapTrack& t, uint8_t pitch) {
       ++held;
       if (!oldest_held || v->started < oldest_held->started) oldest_held = v.get();
     }
-  if (held >= t.voices && oldest_held) return oldest_held;
-  return any_voice(t.instrument == InstrumentType::Macro);
+  if (held >= t.voices && oldest_held) cut(*oldest_held);
+  return any_voice(synth);
+}
+
+void Engine::cut(Voice& v) {
+  if (v.track < 0 || v.cut_left > 0) return;
+  v.cut_left = kCutSamples;
+  v.gate = 0;  // no longer a held note: not counted, not released again
+  v.live = false;
+  v.released = clock_;
 }
 
 Engine::Voice* Engine::any_voice(bool synth) {
   // With the synth voices all in use, a macro note takes one of them, so the macro oscillators
   // never cost more than their limit however many samples play.
-  int synths = 0;
-  if (synth && max_synth_voices_)
-    for (auto& v : voices_) synths += v->track >= 0 && v->instrument == InstrumentType::Macro;
+  // Voices fading out after a cut don't count: they are the reserve's.
+  int synths = 0, busy = 0;
+  Voice* free_voice = nullptr;
+  for (auto& v : voices_) {
+    if (v->track < 0) {
+      if (!free_voice) free_voice = v.get();
+      continue;
+    }
+    if (v->cut_left > 0) continue;
+    ++busy;
+    synths += v->instrument == InstrumentType::Macro;
+  }
   const bool synth_only = synth && max_synth_voices_ && synths >= max_synth_voices_;
-  // A free voice, else the oldest released one anywhere, else the oldest of all.
+  if (free_voice && busy < max_voices_ && !synth_only) return free_voice;
+  // At the limit: the oldest released note (of the synth voices, if that's the limit), else the
+  // oldest held one, fades out to make room.
   Voice* best = nullptr;
   for (auto& v : voices_) {
-    if (synth_only && (v->track < 0 || v->instrument != InstrumentType::Macro)) continue;
-    if (v->track < 0) return v.get();
+    if (v->track < 0 || v->cut_left > 0) continue;
+    if (synth_only && v->instrument != InstrumentType::Macro) continue;
     bool better = !best || (v->gate == 0 && best->gate > 0) ||
                   ((v->gate == 0) == (best->gate == 0) && v->started < best->started);
     if (better) best = v.get();
   }
-  // Out of voices: count it if what's cut off is a held note, or a tail still loud enough to
-  // notice going (above -30 dB), so the app can say so. Quieter tails vanish unnoticed in a mix.
+  // Count it if what's cut off is a held note, or a tail still loud enough to notice going (above
+  // -30 dB), so the app can say so. Quieter tails vanish unnoticed in a mix.
   if (best && (best->gate > 0 || best->last_peak * best->gain > kAudibleTail))
     voices_stolen_.store(voices_stolen_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-  return best;
+  if (best) cut(*best);
+  if (free_voice) return free_voice;
+  // The reserve is in use too (many cuts at once): the voice nearest the end of its fade, at once.
+  Voice* last = nullptr;
+  for (auto& v : voices_)
+    if (v->cut_left > 0 && (!last || v->cut_left < last->cut_left)) last = v.get();
+  return last ? last : best ? best : voices_[0].get();
 }
 
 bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone) {
@@ -445,6 +477,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
 void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone) {
   const SnapTrack& t = snap_->tracks[size_t(track)];
   v.track = track;
+  v.cut_left = 0;
   v.instrument = t.instrument;
   v.note = n;
   v.gain = n.velocity / 127.0f;
@@ -579,11 +612,7 @@ bool Engine::start_multi(int track, const SnapTrack& t, const Note& n, int64_t g
   }
   if (held >= t.voices && oldest_pitch >= 0)
     for (auto& v : voices_)
-      if (v->track == track && v->gate > 0 && (t.voices == 1 || v->note.pitch == oldest_pitch)) {
-        v->env.kill(kChokeSeconds);
-        v->gate = 0;
-        v->live = false;
-      }
+      if (v->track == track && v->gate > 0 && (t.voices == 1 || v->note.pitch == oldest_pitch)) cut(*v);
   for (int k = 0; k < count; ++k) {
     Voice* v = any_voice(false);
     start_voice(*v, track, n, gate, false, play[k]);
@@ -1107,6 +1136,16 @@ void Engine::render_block(float* out, int frames) {
         }
       }
       v.tone.process(vl, vr, n);
+      bool cut_done = false;
+      if (v.cut_left > 0) {  // cut off for a new note: a straight fade to silence
+        for (int i = 0; i < n; ++i) {
+          const float g = float(std::max(0, v.cut_left - i - 1)) / float(kCutSamples);
+          vl[i] *= g;
+          vr[i] *= g;
+        }
+        v.cut_left = std::max(0, v.cut_left - n);
+        cut_done = v.cut_left == 0;
+      }
 
       // Mix. The macro oscillator is mono: equal-power pan. Samples are stereo: balance, plus
       // the kit slot's own pan.
@@ -1151,6 +1190,7 @@ void Engine::render_block(float* out, int frames) {
         if (finished || clock_ - v.started > uint64_t(kMaxRingSamples)) v.track = -1;  // free
       }
       if (v.instrument == InstrumentType::Sampler && v.done && grid_end) v.track = -1;
+      if (cut_done) v.track = -1;  // faded out after a cut: free
       if (grid_end) {
         v.last_peak = peak;
         peak = 0;

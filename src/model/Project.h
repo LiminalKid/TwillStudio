@@ -53,6 +53,7 @@ enum ParamId : uint16_t {
   kParamSustain = 46,
   kParamRelease = 47,
   kParamAmpMode = 48,  // macro oscillator: 0 = its own low-pass gate, 1 = the ADSR
+  kParamHpCutoff = 49,  // the high-pass half of FilterType::LowHighPass
   // MIDI Out: the track's two assignable controllers (Track::midi_cc), 0-127.
   kParamMidiCcA = 60,
   kParamMidiCcB = 61,
@@ -227,7 +228,9 @@ struct MacroSettings {
 // Multi: a multisample, its zones read from a sample library's preset (model/Multisample.h).
 enum class SamplerMode : uint8_t { Single = 0, Slice = 1, Kit = 2, Multi = 3 };
 enum class LoopMode : uint8_t { Off = 0, Forward = 1, PingPong = 2 };
-enum class FilterType : uint8_t { Off = 0, LowPass = 1, BandPass = 2, HighPass = 3 };
+// LowHighPass: a low-pass into a high-pass, no resonance; cutoff is the low-pass's, hp_cutoff the
+// high-pass's.
+enum class FilterType : uint8_t { Off = 0, LowPass = 1, BandPass = 2, HighPass = 3, LowHighPass = 4 };
 
 constexpr int kKitSlots = 16;  // kit slot i plays on note kKitFirstNote + i
 constexpr int kKitFirstNote = 36;
@@ -295,6 +298,7 @@ std::vector<ParamId> mod_destinations(InstrumentType t);
 struct ToneSettings {
   FilterType filter = FilterType::Off;
   float cutoff = 1, resonance = 0, drive = 0;
+  float hp_cutoff = 0;  // LowHighPass only (track chunk version 11)
   float attack = 0, decay = 0.5f, sustain = 1, release = 0.3f;  // 0-1, see env_seconds()
   int amp_mode = 0;  // macro oscillator: 0 = its low-pass gate, 1 = the ADSR
   bool operator==(const ToneSettings& o) const;
@@ -339,6 +343,16 @@ struct Track {
 
   bool operator==(const Track& o) const;
 };
+
+// A track's sound, as a sound preset or kit keeps it: the instrument and everything on the sound
+// page (engine or sampler settings, kit slots, filter, drive, envelope, modulators, voices), not
+// the mixer's settings, the name, colour or MIDI. Copies those from `from` onto `to`.
+void copy_sound(const Track& from, Track& to);
+// Whether a track's sound can be kept as a preset: the synth and the sampler (not MIDI Out or a
+// plugin).
+bool has_sound_preset(const Track& t);
+// A sampler track in kit mode: its presets are kits.
+bool is_kit(const Track& t);
 
 // The master section and the send effects' settings.
 struct MixSettings {

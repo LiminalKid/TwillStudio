@@ -145,6 +145,14 @@ class App {
   void listen(int track);
   // The track's settings panel (X on its header in the arrangement, X in the sound view).
   void open_track_settings(int track);
+  // Sound presets and kits (the sound view's Load and Save rows): kits for a kit track, sounds for
+  // the rest, in the data folder's kits/ and sounds/. Loading replaces the track's whole sound
+  // (copy_sound()) as one undoable edit and plays a note; the list stays open to try the next.
+  // A kit's list starts with the factory kit.
+  void open_sound_presets(int track);
+  void save_sound_preset(int track);  // asks for a name, starting from the track's
+  static constexpr const char* kSoundsFolder = "sounds";
+  static constexpr const char* kKitsFolder = "kits";
   // A track's sound, as one list: the macro oscillator's engines, then the sampler, then MIDI out.
   // "Engine" in the app means a place in this list.
 #if TWILL_PLUGINS
@@ -194,6 +202,8 @@ class App {
   void add_song_fields(std::vector<InspectorField>& fields);
   void add_render_fields(std::vector<InspectorField>& fields);
   void add_midi_fields(std::vector<InspectorField>& fields);
+  // The Output boost setting, in the menu's settings and the mixer's effects panel.
+  void add_output_boost_field(std::vector<InspectorField>& fields);
   void open_about();  // version, commit and build date
   // A screenshot on request, for a handheld whose screen can't be read from outside: when the file
   // kScreenshotRequest appears in the data folder, the frame on screen is saved as
@@ -438,6 +448,9 @@ class App {
   // Name editing (a character at a time, with the d-pad).
   bool name_edit_ = false;
   int name_track_ = -1;  // the track being named; -1: the song
+  bool name_sound_ = false;  // naming a sound preset (or kit) of name_track_'s, to save it
+  void load_sound_preset(int track, const Track& sound, const std::string& name);
+  bool write_sound_preset(int track, const std::string& name);  // false: not saved (asked first)
   std::string name_draft_;
   int name_cursor_ = 0;
   // Discard confirmations.

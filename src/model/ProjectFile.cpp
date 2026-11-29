@@ -8,7 +8,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 6, kTrakVersion = 10, kClipVersion = 2;
+constexpr uint16_t kProjVersion = 6, kTrakVersion = 11, kClipVersion = 2;
 
 class Writer {
  public:
@@ -185,6 +185,7 @@ std::vector<uint8_t> save_project(const Project& p) {
     for (const KitSlot& k : t.sampler.kit) w.f32(k.decay);  // version 8
     w.u8(uint8_t(t.macro.arp_rate));                        // version 9
     w.str(t.sampler.preset);                                 // version 10
+    w.f32(t.tone.hp_cutoff);                                 // version 11
     w.end_chunk(c);
   }
 #if TWILL_PLUGINS
@@ -242,6 +243,30 @@ std::vector<uint8_t> save_project(const Project& p) {
     w.end_chunk(c);
   }
   return w.take();
+}
+
+std::vector<uint8_t> save_sound(const Track& t, const std::string& name) {
+  Project p;
+  p.name = name;
+  Track s;
+  copy_sound(t, s);
+  s.name = name;
+  p.tracks.push_back(s);
+  return save_project(p);
+}
+
+bool load_sound(const uint8_t* data, size_t size, Track& out, std::string& error) {
+  Project p;
+  if (!load_project(data, size, p, error)) return false;
+  if (p.tracks.empty() || !has_sound_preset(p.tracks[0])) {
+    error = "no sound in it";
+    return false;
+  }
+  Track t;
+  copy_sound(p.tracks[0], t);
+  t.name = p.tracks[0].name;
+  out = t;
+  return true;
 }
 
 bool load_project(const uint8_t* data, size_t size, Project& out, std::string& error) {
@@ -349,7 +374,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
           if (i < kKitSlots) sm.kit[i] = k;
         }
         ToneSettings& tn = t.tone;
-        tn.filter = FilterType(std::min<uint8_t>(r.u8(), 3));
+        tn.filter = FilterType(std::min<uint8_t>(r.u8(), 4));
         for (float* v : {&tn.cutoff, &tn.resonance, &tn.drive, &tn.attack, &tn.decay, &tn.sustain, &tn.release})
           *v = r.f32();
         tn.amp_mode = r.u8() ? 1 : 0;
@@ -377,6 +402,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
         for (KitSlot& k : t.sampler.kit) k.decay = std::max(0.0f, std::min(1.0f, r.f32()));
       if (version >= 9) t.macro.arp_rate = ArpRate(std::min<uint8_t>(r.u8(), kNumArpRates - 1));
       if (version >= 10) t.sampler.preset = r.str();
+      if (version >= 11) t.tone.hp_cutoff = std::max(0.0f, std::min(1.0f, r.f32()));
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
     } else if (std::memcmp(tag, "CLIP", 4) == 0) {
       Clip cl;

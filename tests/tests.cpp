@@ -33,6 +33,7 @@
 #include "engine/Effects.h"
 #include "engine/Engine.h"
 #include "engine/PlaitsVoice.h"
+#include "engine/VoiceDsp.h"
 #include "model/Multisample.h"
 #include "engine/Sample.h"
 #include "model/Edit.h"
@@ -318,6 +319,9 @@ twill::Project rich_project() {
   n.set_lock(twill::kParamMorph, 0.125f);
   p.tracks[0].macro.arp_rate = twill::ArpRate::ThirtySecond;
   p.tracks[1].sampler.preset = "Libraries/Piano/Piano.dspreset";
+  p.tracks[0].tone.filter = twill::FilterType::LowHighPass;
+  p.tracks[0].tone.cutoff = 0.7f;
+  p.tracks[0].tone.hp_cutoff = 0.3f;
   twill::EditHistory h(p);
   h.add_note(p.clips[0].id, n);
   h.add_note(p.clips[1].id, note_at(Q, 40));
@@ -575,6 +579,35 @@ void test_touching_notes_retrigger_unless_legato() {
   for (double j : touching_note_jumps(0, 1, 0.45f)) CHECK(j > 0.8);
 }
 
+// Low + high-pass: a band between the two cutoffs passes, both sides are cut, and with the cutoffs
+// at their ends it is flat. A sine's level after the filter, at each frequency.
+void test_low_high_pass_filter() {
+  auto gain = [](float lp, float hp, double hz) {
+    twill::ToneSettings t;
+    t.filter = twill::FilterType::LowHighPass;
+    t.cutoff = lp;
+    t.hp_cutoff = hp;
+    t.resonance = 1;  // not used in this mode
+    twill::ToneStage st;
+    st.reset();
+    st.set(t, 48000);
+    const int n = 48000;
+    std::vector<float> l(n), r(n);
+    for (int i = 0; i < n; ++i) l[i] = r[i] = float(std::sin(2 * M_PI * hz * i / 48000));
+    st.process(l.data(), r.data(), n);
+    double peak = 0;
+    for (int i = n / 2; i < n; ++i) peak = std::max(peak, double(std::fabs(l[i])));
+    return peak;
+  };
+  // 0-1 to 20 Hz - 20 kHz: 0.3 is about 159 Hz, 0.7 about 2.5 kHz.
+  CHECK_MSG(gain(0.7f, 0.3f, 630) > 0.8, "band: %.3f", gain(0.7f, 0.3f, 630));
+  CHECK_MSG(gain(0.7f, 0.3f, 40) < 0.1, "below: %.3f", gain(0.7f, 0.3f, 40));
+  CHECK_MSG(gain(0.7f, 0.3f, 10000) < 0.1, "above: %.3f", gain(0.7f, 0.3f, 10000));
+  // Wide open: flat from 100 Hz to 5 kHz (no resonant peak either).
+  for (double hz : {100.0, 1000.0, 5000.0})
+    CHECK_MSG(std::fabs(gain(1, 0, hz) - 1) < 0.05, "open at %.0f Hz: %.3f", hz, gain(1, 0, hz));
+}
+
 void test_legato_keeps_modulators() {
   // An envelope modulator opening the filter: it restarts with every struck note, but a legato
   // note carries it on, like the amp envelope.
@@ -785,6 +818,38 @@ struct SamplerFixture {
     return out;
   }
 };
+
+// A note cut off for a new one fades out instead of stopping dead: on a one-voice track, at a
+// track's polyphony, and with every voice in the engine in use. A steady sine is cut at points
+// across its cycle; around the cut, no step between samples may be much bigger than the sine's own.
+void test_cut_notes_fade() {
+  std::string err;
+  std::vector<uint8_t> w = sine_wav(48000, 2, 3.0f);
+  struct Case {
+    int voices, pool;
+  };
+  for (const Case& k : {Case{1, 16}, Case{2, 16}, Case{8, 2}}) {
+    for (int offset : {0, 7, 13, 19, 25}) {
+      SamplerFixture f(twill::decode_sample(w.data(), w.size(), "s", err));
+      f.p.tracks[0].voices = k.voices;
+      const Tick at = Q + offset * 4;  // where in the old note's cycle the cut lands
+      f.p.clips[0].notes = {note_at(0, 60, 2 * Q), note_at(Q / 2, 64, 2 * Q), note_at(at, 67, Q)};
+      twill::Engine e(k.pool);
+      e.submit(twill::build_snapshot(f.p, 16, 1, [&](const std::string&) { return f.sample.get(); }));
+      e.play();
+      std::vector<float> o(size_t(1.2 * 48000) * 2);
+      for (size_t pos = 0; pos < o.size() / 2; pos += 256) e.render(&o[pos * 2], int(std::min<size_t>(256, o.size() / 2 - pos)));
+      // The steady steps: the notes before the cut, and those after it.
+      double steady = 0, worst = 0;
+      const size_t c = size_t(double(at) / Q * 60.0 / f.p.tempo * 48000);
+      for (size_t i = 2 * (c - 8000); i < 2 * (c - 1000); i += 2) steady = std::max(steady, double(std::fabs(o[i] - o[i - 2])));
+      for (size_t i = 2 * (c + 1000); i < 2 * (c + 8000); i += 2) steady = std::max(steady, double(std::fabs(o[i] - o[i - 2])));
+      for (size_t i = 2 * (c - 200); i < 2 * (c + 400); i += 2) worst = std::max(worst, double(std::fabs(o[i] - o[i - 2])));
+      CHECK_MSG(worst < 1.3 * steady, "voices %d, pool %d, offset %d: step %.4f at the cut, %.4f steady", k.voices,
+                k.pool, offset, worst, steady);
+    }
+  }
+}
 
 // --- Multisamples ----------------------------------------------------------------------------
 
@@ -1869,6 +1934,9 @@ struct UiDriver {
     step(hold | buttons);
     step(hold);
   }
+  void tap(uint32_t buttons, uint32_t hold, int times) {
+    for (int i = 0; i < times; ++i) tap(buttons, hold);
+  }
   // Moves the open panel's selection down to the row called `label`; false if there's none.
   bool go_to_row(const char* label) {
     for (int i = 0; i < 64; ++i) {
@@ -1929,6 +1997,67 @@ void test_ui_note_panel_start_length_snap() {
   for (const twill::Note& x : ui.clip().notes)
     if (x.pitch == pitch && x.start == Q / 4) n = &x;
   CHECK(n && n->length == Q / 4);
+}
+
+// An undo after a paste takes back the paste and nothing more, however the edit before it ended:
+// a held A let go while Select was down (copying, or going into the clip) is still its own step.
+void test_ui_undo_paste_alone() {
+  // In the roll: add a note, its A let go only after Select is down.
+  for (int flow = 0; flow < 3; ++flow) {
+    UiDriver ui;
+    ui.tap(twill::kRight, twill::kSelect);  // the Kick clip
+    ui.tap(twill::kUp);                     // an empty row
+    if (flow == 0) {
+      ui.tap(twill::kA);
+    } else if (flow == 1) {  // A still held for Select + Y
+      ui.step(twill::kA);
+      ui.step(twill::kA | twill::kSelect);
+      ui.step(twill::kA | twill::kSelect | twill::kY);
+      ui.step(twill::kSelect);
+      ui.step(0);
+    } else {  // Select down before A comes up
+      ui.step(twill::kA);
+      ui.step(twill::kA | twill::kSelect);
+      ui.step(twill::kSelect);
+      ui.step(0);
+    }
+    const size_t added = ui.clip().notes.size();
+    ui.tap(twill::kA);                  // select it
+    ui.tap(twill::kY, twill::kSelect);  // copy
+    for (int i = 0; i < 6; ++i) ui.tap(twill::kRight);
+    ui.tap(twill::kR, twill::kSelect);  // paste
+    CHECK(ui.clip().notes.size() == added + 1);
+    ui.tap(twill::kB, twill::kSelect);  // undo: the paste only
+    CHECK_MSG(ui.clip().notes.size() == added, "flow %d: %zu notes after undo, %zu before the paste", flow,
+              ui.clip().notes.size(), added);
+  }
+  // The arrangement: lengthen a clip (A held + Right), go into it, paste notes, undo.
+  for (int flow = 0; flow < 2; ++flow) {
+    UiDriver ui;
+    const twill::Tick was = ui.app.project().tracks[0].arrangement.front().length;
+    ui.step(twill::kA);
+    ui.step(twill::kA | twill::kRight);
+    ui.step(twill::kA);
+    if (flow == 0) {  // A let go, then into the clip
+      ui.step(0);
+      ui.tap(twill::kRight, twill::kSelect);
+    } else {  // into the clip with A still held
+      ui.step(twill::kA | twill::kSelect);
+      ui.step(twill::kA | twill::kSelect | twill::kRight);
+      ui.step(twill::kSelect);
+      ui.step(0);
+    }
+    const twill::Tick longer = ui.app.project().tracks[0].arrangement.front().length;
+    CHECK(longer > was);
+    CHECK(ui.app.view() == twill::App::View::PianoRoll);
+    ui.tap(twill::kA);                  // select the note under the cursor
+    ui.tap(twill::kY, twill::kSelect);  // copy
+    ui.tap(twill::kUp);
+    ui.tap(twill::kR, twill::kSelect);  // paste
+    ui.tap(twill::kB, twill::kSelect);  // undo: the paste only
+    CHECK_MSG(ui.app.project().tracks[0].arrangement.front().length == longer, "flow %d: the clip went back to %d ticks",
+              flow, int(ui.app.project().tracks[0].arrangement.front().length));
+  }
 }
 
 void test_ui_copy_paste() {
@@ -2214,7 +2343,7 @@ void test_ui_pick_multisample() {
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
   ui.tap(twill::kLeft, twill::kSelect);  // -> sound view
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // engine -> sampler
-  ui.tap(twill::kDown);                               // mode
+  ui.tap(twill::kDown, 0, 3);                         // past Load and Save: mode
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // single -> slices -> kit -> multi
   CHECK(ui.app.project().tracks[0].sampler.mode == twill::SamplerMode::Multi);
   ui.tap(twill::kDown);  // Preset
@@ -2407,7 +2536,7 @@ void test_ui_browser_up_a_folder() {
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
   ui.tap(twill::kLeft, twill::kSelect);  // -> sound view
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // engine -> sampler
-  ui.tap(twill::kDown);  // mode
+  ui.tap(twill::kDown, 0, 3);  // past Load and Save: mode
   ui.tap(twill::kDown);  // sample
   ui.tap(twill::kA);     // the browser, in samples/: [Up a folder], Factory/ (selected)
   ui.tap(twill::kA);     // into Factory/: [Up a folder], 36 Kick.wav (selected), ...
@@ -2473,7 +2602,7 @@ void test_ui_browser_bundles() {
   ui.tap(twill::kLeft, twill::kSelect);
   ui.tap(twill::kLeft, twill::kSelect);  // sound view
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // sampler
-  ui.tap(twill::kDown);
+  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Mode
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // Multi
   ui.tap(twill::kDown);  // Preset
   ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected), Libs/
@@ -2507,7 +2636,7 @@ void test_ui_browser_jumps() {
   ui.tap(twill::kLeft, twill::kSelect);
   ui.tap(twill::kLeft, twill::kSelect);  // sound view
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // sampler
-  ui.tap(twill::kDown);
+  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Mode
   ui.tap(twill::kDown);  // Sample
   ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected), Many/
   ui.tap(twill::kDown);
@@ -2541,11 +2670,13 @@ void test_ui_sound_view_kit() {
   ui.tap(twill::kLeft, twill::kSelect);  // -> sound view
   CHECK(ui.app.view() == twill::App::View::Instrument);
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // engine: bass drum -> snare -> hi-hat -> sampler
-  ui.tap(twill::kDown);
+  ui.tap(twill::kDown, 0, 3);  // past Load and Save: mode
   ui.tap(twill::kRight);
   ui.tap(twill::kRight);  // mode: single -> slices -> kit
-  ui.tap(twill::kDown);
-  ui.tap(twill::kA);      // load the factory kit
+  ui.tap(twill::kUp, 0, 2);  // Load a kit
+  ui.tap(twill::kA);      // the list: the factory kit first
+  CHECK(ui.app.inspector_open() && ui.app.inspector_fields().size() == 1);
+  ui.tap(twill::kA);      // load it
   const twill::Track& t = ui.app.project().tracks[0];
   CHECK(t.instrument == twill::InstrumentType::Sampler);
   CHECK(t.sampler.mode == twill::SamplerMode::Kit);
@@ -2555,21 +2686,109 @@ void test_ui_sound_view_kit() {
   CHECK(t.sampler.kit[38 - twill::kKitFirstNote].sample == "samples/Factory/38 Snare.wav");
   CHECK(t.sampler.kit[42 - twill::kKitFirstNote].choke == 1 && t.sampler.kit[46 - twill::kKitFirstNote].choke == 1);
   CHECK(t.sampler.kit[46 - twill::kKitFirstNote].decay < 1 && t.sampler.kit[51 - twill::kKitFirstNote].decay == 1);
-  // Once the kit has been changed, loading the factory kit again takes a second press.
-  twill::Track changed = t;
-  changed.sampler.kit[0].tune = 5;
-  ui.app.history().change_track(0, changed);
-  ui.tap(twill::kA);
-  CHECK(ui.app.project().tracks[0].sampler.kit[0].tune == 5);
-  ui.tap(twill::kA);
-  CHECK(ui.app.project().tracks[0].sampler.kit[0].tune == 0);
-  ui.tap(twill::kB, twill::kSelect);  // one undo brings the changed kit back
-  CHECK_MSG(ui.app.project().tracks[0].sampler.kit[0].tune == 5, "after undo: tune %.1f, %s",
-            ui.app.project().tracks[0].sampler.kit[0].tune, ui.app.project().tracks[0].sampler.kit[0].sample.c_str());
+  // Loading is one edit: undo brings back the empty kit; the list stays open to try another.
+  CHECK(ui.app.inspector_open());
+  ui.tap(twill::kB);  // close the list
   ui.tap(twill::kB, twill::kSelect);
-  for (int i = 0; i < 6; ++i) ui.tap(twill::kB, twill::kSelect);  // undo all six changes
-  CHECK(ui.app.project().tracks[0].instrument == twill::InstrumentType::Macro);
   CHECK(ui.app.project().tracks[0].sampler.kit[0].sample.empty());
+  for (int i = 0; i < 6; ++i) ui.tap(twill::kB, twill::kSelect);  // undo the engine and mode changes
+  CHECK(ui.app.project().tracks[0].instrument == twill::InstrumentType::Macro);
+}
+
+// Sound presets: a file keeps a track's whole sound and nothing of its mix; loading puts back
+// exactly that.
+void test_sound_preset_file() {
+  twill::Project p = rich_project();
+  twill::Track src = p.tracks[1];  // a kit, with a filter
+  src.voices = 0;                  // legato
+  src.mods[2] = twill::Modulator{twill::ModType::Envelope, twill::kParamCutoff, 0.6f, twill::LfoShape::Sine, 0.5f, false, 0.1f, 0.3f, true};
+  src.level = 0.33f;
+  src.pan = 0.5f;
+  src.send_delay = 0.7f;
+  const std::vector<uint8_t> bytes = twill::save_sound(src, "Crunchy Kit");
+  twill::Track got;
+  std::string err;
+  CHECK(twill::load_sound(bytes.data(), bytes.size(), got, err));
+  CHECK(got.name == "Crunchy Kit");
+  twill::Track want;
+  twill::copy_sound(src, want);
+  want.name = "Crunchy Kit";
+  CHECK(got == want);  // the sound, and none of the mix (level, pan, sends at their defaults)
+  // Onto another track: its mix and name stay.
+  twill::Track dest = p.tracks[0];
+  twill::copy_sound(got, dest);
+  CHECK(dest.level == p.tracks[0].level && dest.pan == p.tracks[0].pan && dest.name == p.tracks[0].name);
+  CHECK(dest.sampler == src.sampler && dest.tone == src.tone && dest.voices == 0 && dest.mods[2] == src.mods[2]);
+  // Not a sound: refused with a reason.
+  std::vector<uint8_t> junk = {1, 2, 3};
+  CHECK(!twill::load_sound(junk.data(), junk.size(), got, err) && !err.empty());
+}
+
+// Saving a sound from the sound view and loading it back, with the buttons.
+void test_ui_sound_presets() {
+  UiDriver ui;
+  ui.tap(twill::kLeft, twill::kSelect);
+  ui.tap(twill::kLeft, twill::kSelect);  // sound view
+  ui.app.set_track(1);                   // a synth track
+  ui.step(0);
+  twill::Track t = ui.app.project().tracks[1];
+  t.macro.engine = 3;
+  t.macro.timbre = 0.2f;
+  t.tone.filter = twill::FilterType::LowHighPass;
+  t.tone.hp_cutoff = 0.4f;
+  t.voices = 0;
+  ui.app.history().change_track(1, t);
+  const twill::Track saved = ui.app.project().tracks[1];
+  ui.tap(twill::kDown, 0, 2);  // Save the sound
+  ui.tap(twill::kA);           // the name editor, with the track's name
+  ui.tap(twill::kA);           // save
+  const std::string path = std::string("sounds/") + saved.name + ".twillsound";
+  CHECK_MSG(ui.platform.files.count(path) == 1, "no %s", path.c_str());
+  // Change the sound and the mix, then load the preset: the sound comes back, the mix stays.
+  t = ui.app.project().tracks[1];
+  t.macro.engine = 7;
+  t.tone.filter = twill::FilterType::Off;
+  t.level = 0.25f;
+  ui.app.history().change_track(1, t);
+  ui.tap(twill::kUp);  // Load a sound preset
+  ui.tap(twill::kA);   // the list
+  CHECK(ui.app.inspector_open());
+  CHECK(ui.app.inspector_fields().size() == 1 && ui.app.inspector_fields()[0].label == saved.name);
+  ui.tap(twill::kA);   // load it
+  const twill::Track& now = ui.app.project().tracks[1];
+  CHECK(now.macro == saved.macro && now.tone == saved.tone && now.voices == 0);
+  CHECK(now.level == 0.25f);
+  CHECK(now.name == saved.name);
+  ui.tap(twill::kB);                  // close the list
+  ui.tap(twill::kB, twill::kSelect);  // undo the load
+  CHECK(ui.app.project().tracks[1].macro.engine == 7);
+  // Saving over it with a different sound asks first; the first A leaves the file as it was.
+  const std::vector<uint8_t> before = ui.platform.files[path];
+  ui.tap(twill::kDown);  // Save the sound
+  ui.tap(twill::kA);
+  ui.tap(twill::kA);     // asks
+  CHECK(ui.platform.files[path] == before);
+  ui.tap(twill::kA);     // replaces
+  CHECK(ui.platform.files[path] != before);
+  // A track still called "Track N" takes the preset's name; a kit goes to kits/.
+  t = ui.app.project().tracks[1];
+  t.name = "Track 2";
+  ui.app.history().change_track(1, t);
+  ui.tap(twill::kUp);
+  ui.tap(twill::kA);
+  ui.tap(twill::kA);
+  CHECK(ui.app.project().tracks[1].name == saved.name);
+  ui.tap(twill::kB);
+  ui.app.set_track(0);
+  t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Kit;
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  ui.tap(twill::kDown);  // from Load (the row the selection was left on): Save the kit
+  ui.tap(twill::kA);
+  ui.tap(twill::kA);
+  CHECK(ui.platform.files.count("kits/" + ui.app.project().tracks[0].name + ".twillkit") == 1);
 }
 
 // A sample the project stops using is freed once the engine has let go of it, and comes back when
@@ -2838,6 +3057,13 @@ void test_ui_output_boost() {
   next.start();
   CHECK(next.output_boost_db() == 6);
   next.stop();
+  // The same setting in the mixer's effects panel (X).
+  ui.app.show(twill::App::View::Mixer);
+  ui.tap(twill::kX);
+  CHECK(ui.go_to_row("Output boost"));
+  ui.tap(twill::kLeft);
+  CHECK(ui.app.output_boost_db() == 3);
+  ui.tap(twill::kB);
 }
 
 // A settings value too long for its row is cut short with "...", never past the room it has.
@@ -4899,6 +5125,10 @@ int main(int argc, char** argv) {
       {"track_limit", test_track_limit},
       {"sound_is_produced", test_sound_is_produced},
       {"file_round_trip", test_file_round_trip},
+      {"low_high_pass_filter", test_low_high_pass_filter},
+      {"cut_notes_fade", test_cut_notes_fade},
+      {"sound_preset_file", test_sound_preset_file},
+      {"ui_sound_presets", test_ui_sound_presets},
       {"file_skips_unknown_data", test_file_skips_unknown_data},
       {"file_rejects_damage", test_file_rejects_damage},
       {"undo_redo", test_undo_redo},
@@ -4941,6 +5171,7 @@ int main(int argc, char** argv) {
       {"ui_roll_add_move_resize_delete_undo", test_ui_roll_add_move_resize_delete_undo},
       {"ui_roll_fine_nudge", test_ui_roll_fine_nudge},
       {"ui_copy_paste", test_ui_copy_paste},
+      {"ui_undo_paste_alone", test_ui_undo_paste_alone},
       {"ui_note_panel_start_length_snap", test_ui_note_panel_start_length_snap},
       {"ui_rectangle_select_and_delete", test_ui_rectangle_select_and_delete},
       {"ui_arrangement_new_clip_and_undo", test_ui_arrangement_new_clip_and_undo},

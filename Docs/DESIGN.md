@@ -529,6 +529,24 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   random; free 0.05–20 Hz or synced 4 bars to 1/16), velocity and key tracking, each to pitch
   (±24 semitones) or a continuous sound setting, with a signed depth.
   Order of application: track setting, then automation lane, then the note's lock, then modulators.
+- *As built (0.8.1):* **sound presets and kits.** The sound view's second and third rows ("Load a sound
+  preset" and "Save as a sound preset", or "Load a kit" and "Save the kit"; Multi mode's preset row is
+  "Library preset", so the two aren't confused), keep a track's whole sound (copy_sound(): the instrument, engine or sampler settings, kit
+  slots, filter, drive, envelope, modulators and voices; not the mix, name, colour or MIDI) in the
+  data folder's `sounds/` (`.twillsound`), or for a kit track `kits/` (`.twillkit`). The file is a
+  project file holding one track, so it is read and written by the song code and keeps every
+  setting. Loading is one undoable edit and plays a note; the list stays open to try the next. A
+  kit's list starts with the factory kit (this replaced the "Load the factory kit" row). A track
+  still called "Track N" takes the preset's name. Saving over a different preset asks first.
+- *As built (0.8.1):* a note cut off for a new one (a track's polyphony, a one-voice sampler track,
+  a drum hit again, the engine's voice pool) fades out over 5 ms on its own voice while the new note
+  starts at once on another; the engine keeps 2 voices beyond its pool for these fades. A one-voice
+  synth keeps its voice (legato, glide); with Amp on ADSR its envelope dips to silence in at most
+  3 ms before the new attack.
+- *As built (0.8.1):* a fifth filter type, **Low + high-pass**: a low-pass into a high-pass, each
+  12 dB/octave at a Q of 0.707 (no resonance). The sound page shows **LP cutoff** (the usual cutoff)
+  and **HP cutoff** (its own setting, track chunk version 11) in place of Cutoff and Resonance; both
+  can be automated and modulated.
 - *As built (0.2.0):* each LFO has a **Phase** setting. *Each note* (the default) restarts it at
   every note-on, per voice. Otherwise there is one LFO per track that runs across notes: a free LFO
   runs from when playback starts (so a song plays the same each time) and keeps going while

@@ -33,9 +33,10 @@ const std::vector<ParamInfo> kSamplerParams = {
     {kParamSlices, "Slices", 2, 64, 16, true},
 };
 const std::vector<ParamInfo> kToneParams = {
-    {kParamFilterType, "Filter", 0, 3, 0, true},
+    {kParamFilterType, "Filter", 0, 4, 0, true},
     {kParamCutoff, "Cutoff", 0, 1, 1, false},
     {kParamResonance, "Resonance", 0, 1, 0, false},
+    {kParamHpCutoff, "HP cutoff", 0, 1, 0, false},
     {kParamDrive, "Drive", 0, 1, 0, false},
     {kParamAmpMode, "Amp", 0, 1, 0, true},
     {kParamAttack, "Attack", 0, 1, 0, false},
@@ -124,7 +125,7 @@ std::vector<ParamId> mod_destinations(InstrumentType t) {
     for (ParamId id : {kParamHarmonics, kParamTimbre, kParamMorph, kParamDecay, kParamLpgColour}) d.push_back(id);
   else
     for (ParamId id : {kParamSampleStart, kParamFineTune}) d.push_back(id);
-  for (ParamId id : {kParamCutoff, kParamResonance, kParamDrive}) d.push_back(id);
+  for (ParamId id : {kParamCutoff, kParamResonance, kParamHpCutoff, kParamDrive}) d.push_back(id);
   return d;
 }
 
@@ -222,7 +223,8 @@ std::string format_param(ParamId id, float v) {
     case kParamSliceMode: return v > 0.5f ? "At transients" : "Equal";
     case kParamLoopMode: return v < 0.5f ? "Off" : v < 1.5f ? "Forward" : "Ping-pong";
     case kParamReverse: case kParamLimiter: return v > 0.5f ? "On" : "Off";
-    case kParamFilterType: return v < 0.5f ? "Off" : v < 1.5f ? "Low-pass" : v < 2.5f ? "Band-pass" : "High-pass";
+    case kParamFilterType:
+      return v < 0.5f ? "Off" : v < 1.5f ? "Low-pass" : v < 2.5f ? "Band-pass" : v < 3.5f ? "High-pass" : "Low + high-pass";
     case kParamAmpMode: return v < 0.5f ? "Low-pass gate" : "ADSR";
     case kParamRootNote: {
       int n = int(v + 0.5f);
@@ -231,7 +233,7 @@ std::string format_param(ParamId id, float v) {
     case kParamSlices: case kParamEngine: case kParamMidiCcA: case kParamMidiCcB:
       return std::to_string(int(v + 0.5f));
     case kParamFineTune: std::snprintf(b, sizeof b, "%+.0f cents", v * 100); return b;
-    case kParamCutoff: {
+    case kParamCutoff: case kParamHpCutoff: {
       float hz = cutoff_hz(v);
       if (hz < 1000) std::snprintf(b, sizeof b, "%.0f Hz", hz);
       else std::snprintf(b, sizeof b, "%.1f kHz", hz / 1000);
@@ -297,7 +299,8 @@ void SamplerSettings::set(ParamId id, float v) {
 }
 
 bool ToneSettings::operator==(const ToneSettings& o) const {
-  return filter == o.filter && cutoff == o.cutoff && resonance == o.resonance && drive == o.drive &&
+  return filter == o.filter && cutoff == o.cutoff && resonance == o.resonance && hp_cutoff == o.hp_cutoff &&
+         drive == o.drive &&
          attack == o.attack && decay == o.decay && sustain == o.sustain && release == o.release &&
          amp_mode == o.amp_mode;
 }
@@ -307,6 +310,7 @@ float ToneSettings::get(ParamId id) const {
     case kParamFilterType: return float(filter);
     case kParamCutoff: return cutoff;
     case kParamResonance: return resonance;
+    case kParamHpCutoff: return hp_cutoff;
     case kParamDrive: return drive;
     case kParamAttack: return attack;
     case kParamDecayTime: return decay;
@@ -323,6 +327,7 @@ void ToneSettings::set(ParamId id, float v) {
     case kParamFilterType: filter = FilterType(int(v + 0.5f)); break;
     case kParamCutoff: cutoff = v; break;
     case kParamResonance: resonance = v; break;
+    case kParamHpCutoff: hp_cutoff = v; break;
     case kParamDrive: drive = v; break;
     case kParamAttack: attack = v; break;
     case kParamDecayTime: decay = v; break;
@@ -511,8 +516,8 @@ std::vector<ParamId> automatable_params(InstrumentType t) {
     for (ParamId id : {kParamHarmonics, kParamTimbre, kParamMorph, kParamDecay, kParamLpgColour}) v.push_back(id);
   else
     for (ParamId id : {kParamFineTune, kParamSampleStart}) v.push_back(id);
-  for (ParamId id : {kParamCutoff, kParamResonance, kParamDrive, kParamLevel, kParamPan, kParamSendChorus,
-                     kParamSendDelay, kParamSendReverb})
+  for (ParamId id : {kParamCutoff, kParamResonance, kParamHpCutoff, kParamDrive, kParamLevel, kParamPan,
+                     kParamSendChorus, kParamSendDelay, kParamSendReverb})
     v.push_back(id);
   for (ParamId id : mix_automatable_params()) v.push_back(id);
   return v;
@@ -569,6 +574,21 @@ void MacroSettings::set(ParamId id, float v) {
     default: break;
   }
 }
+
+void copy_sound(const Track& from, Track& to) {
+  to.instrument = from.instrument;
+  to.voices = from.voices;
+  to.macro = from.macro;
+  to.sampler = from.sampler;
+  to.tone = from.tone;
+  std::copy(std::begin(from.mods), std::end(from.mods), std::begin(to.mods));
+}
+
+bool has_sound_preset(const Track& t) {
+  return t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler;
+}
+
+bool is_kit(const Track& t) { return t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit; }
 
 bool Track::operator==(const Track& o) const {
   return name == o.name && colour == o.colour && instrument == o.instrument && voices == o.voices &&

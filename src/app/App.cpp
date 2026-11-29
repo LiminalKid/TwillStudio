@@ -487,6 +487,93 @@ std::string file_safe(const std::string& name) {
 }
 }  // namespace
 
+namespace {
+// A track still has the name it was made with ("Track 5"), not one chosen for it.
+bool default_track_name(const std::string& name) {
+  if (name.empty()) return true;
+  if (name.rfind("Track ", 0) != 0 || name.size() == 6) return false;
+  for (size_t i = 6; i < name.size(); ++i)
+    if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+  return true;
+}
+}  // namespace
+
+void App::open_sound_presets(int track) {
+  if (track < 0 || track >= int(project_.tracks.size())) return;
+  const bool kit = is_kit(project_.tracks[size_t(track)]);
+  const char* folder = kit ? kKitsFolder : kSoundsFolder;
+  const std::string ext = kit ? ".twillkit" : ".twillsound";
+  std::vector<InspectorField> list;
+  auto none = [] { return std::string(""); };
+  if (kit) {
+    list.push_back({"Factory kit", none, nullptr, [this, track] {
+                      Track t = factory_kit_track();
+                      load_sound_preset(track, t, "Factory kit");
+                    }});
+  }
+  std::vector<Platform::DirEntry> entries;
+  p_.list_dir(folder, entries);
+  for (const auto& e : entries) {
+    if (e.is_dir || e.name.size() <= ext.size() || e.name.compare(e.name.size() - ext.size(), ext.size(), ext) != 0) continue;
+    const std::string name = e.name.substr(0, e.name.size() - ext.size());
+    const std::string path = std::string(folder) + "/" + e.name;
+    list.push_back({name, none, nullptr, [this, track, name, path] {
+                      std::vector<uint8_t> bytes;
+                      Track t;
+                      std::string error;
+                      if (!p_.read_file(path.c_str(), bytes) || !load_sound(bytes.data(), bytes.size(), t, error)) {
+                        message(error.empty() ? "Couldn't read " + path : "Couldn't load: " + error);
+                        return;
+                      }
+                      load_sound_preset(track, t, name);
+                    }});
+  }
+  if (list.empty())
+    list.push_back({kit ? "No saved kits yet" : "No saved sound presets yet", none, nullptr});
+  open_inspector(kit ? "Load a kit" : "Load a sound preset", std::move(list));
+}
+
+void App::load_sound_preset(int track, const Track& sound, const std::string& name) {
+  if (track < 0 || track >= int(project_.tracks.size())) return;
+  Track t = project_.tracks[size_t(track)];
+  copy_sound(sound, t);
+  if (default_track_name(t.name)) t.name = name;  // a name chosen for the track stays
+  if (!(t == project_.tracks[size_t(track)])) history_.change_track(track, t);
+  message("Loaded \"" + name + "\"");
+  listen(track);
+}
+
+void App::save_sound_preset(int track) {
+  if (track < 0 || track >= int(project_.tracks.size()) || !has_sound_preset(project_.tracks[size_t(track)])) return;
+  close_inspector();
+  name_edit_ = true;
+  name_sound_ = true;
+  name_track_ = track;
+  name_draft_ = project_.tracks[size_t(track)].name;
+  name_cursor_ = int(name_draft_.size());
+  invalidate_all();
+}
+
+bool App::write_sound_preset(int track, const std::string& name) {
+  const Track& t = project_.tracks[size_t(track)];
+  const bool kit = is_kit(t);
+  const char* folder = kit ? kKitsFolder : kSoundsFolder;
+  const std::string path = std::string(folder) + "/" + file_safe(name) + (kit ? ".twillkit" : ".twillsound");
+  std::vector<uint8_t> existing;
+  const std::vector<uint8_t> bytes = save_sound(t, name);
+  if (p_.read_file(path.c_str(), existing) && existing != bytes &&
+      !confirm_twice("overwrite preset", std::string("There's already a ") + (kit ? "kit" : "sound preset") + " called \"" + name +
+                                             "\": press A again to replace it"))
+    return false;
+  p_.make_dir(folder);
+  if (!p_.write_file(path.c_str(), bytes)) {
+    message("Couldn't save " + path);
+    return false;
+  }
+  message(std::string("Saved the ") + (kit ? "kit" : "sound preset") + " \"" + name + "\"");
+  return true;
+}
+
 void App::open_about() {
   auto row = [](const char* label, std::string value) {
     return InspectorField{label, [value] { return value; }, nullptr};
@@ -601,6 +688,7 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
   fields.push_back({"Name", [this] { return project_.name; }, nullptr, [this] {
                       close_inspector();
                       name_edit_ = true;
+                      name_sound_ = false;
                       name_track_ = -1;
                       name_draft_ = project_.name;
                       name_cursor_ = int(name_draft_.size());
@@ -653,6 +741,13 @@ void App::add_render_fields(std::vector<InspectorField>& fields) {
 }
 
 // MIDI: recording from a keyboard, the clock, and the devices connected.
+void App::add_output_boost_field(std::vector<InspectorField>& fields) {
+  // Louder playback on a device that plays quietly; renders stay as mixed.
+  fields.push_back({"Output boost",
+                    [this] { return boost_db_ ? "+" + std::to_string(boost_db_) + " dB" : std::string("Off"); },
+                    [this](int step, bool) { set_output_boost_db(boost_db_ + 3 * step); }});
+}
+
 void App::add_midi_fields(std::vector<InspectorField>& fields) {
   // While on and playing, notes from a MIDI keyboard are recorded into the open clip ("Rec" on top).
   fields.push_back({"Record from MIDI", [this] { return std::string(recording_ ? "On" : "Off"); },
@@ -1001,7 +1096,12 @@ void App::handle_name_edit() {
       std::string name = name_draft_;
       while (!name.empty() && name.back() == ' ') name.pop_back();
       while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-      if (!name.empty() && track) {
+      if (!name.empty() && track && name_sound_) {
+        if (!write_sound_preset(name_track_, name)) {
+          invalidate_all();
+          return;  // asked before replacing one: the editor stays open
+        }
+      } else if (!name.empty() && track) {
         Track t = project_.tracks[size_t(name_track_)];
         if (t.name != name) {
           t.name = name;
@@ -1015,7 +1115,8 @@ void App::handle_name_edit() {
       }
     }
     name_edit_ = false;
-    if (track) arrangement_->open_track_settings(name_track_, 0);  // back to the panel, on the Name row
+    if (track && !name_sound_) arrangement_->open_track_settings(name_track_, 0);  // back to the panel, on the Name row
+    name_sound_ = false;
   }
   invalidate_all();
 }
@@ -1052,6 +1153,7 @@ void App::edit_track_name(int track) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
   close_inspector();
   name_edit_ = true;
+  name_sound_ = false;
   name_track_ = track;
   name_draft_ = project_.tracks[size_t(track)].name;
   name_cursor_ = int(name_draft_.size());
@@ -1061,7 +1163,8 @@ void App::edit_track_name(int track) {
 void App::draw_name_edit(Canvas& c) {
   const Rect r = inspector_rect_;
   const bool track = name_track_ >= 0;
-  draw_panel_frame(c, track ? "TRACK NAME" : "PROJECT NAME");
+  const bool kit = name_sound_ && name_track_ < int(project_.tracks.size()) && is_kit(project_.tracks[size_t(name_track_)]);
+  draw_panel_frame(c, name_sound_ ? (kit ? "SAVE THE KIT AS" : "SAVE THE SOUND PRESET AS") : track ? "TRACK NAME" : "PROJECT NAME");
   const Font& f = Font::get(FontFace::Regular, u(kPanelText));
   const Font& big = Font::get(FontFace::SemiBold, u(20));
   const Font& faint = Font::get(FontFace::Regular, u(14));
@@ -1322,6 +1425,9 @@ void App::step_inspector(int dir) {
 
 void App::handle_global() {
   const InputTracker& in = input_;
+  // A held-button edit is over once neither A nor B is held, whether or not the view saw the
+  // release (on its release frame, the view ends it itself, after acting on it).
+  if (!in.held(kA) && !in.held(kB) && !in.released(kA) && !in.released(kB)) history_.end_gesture();
   if (in.held(kMenu) && in.pressed(kStart)) {
     quit_ = true;
     return;
@@ -1346,6 +1452,9 @@ void App::handle_global() {
     return;
   }
   if (in.held(kSelect)) {
+    // Select's shortcuts (undo, copy, paste, another view) end a held-button edit: what they do
+    // is never part of it, and the view won't see that button's release while Select is down.
+    if (in.pressed(~uint32_t(kSelect))) history_.end_gesture();
     if (in.pressed(kB)) message(history_.undo() ? "Undone" : "Nothing to undo");
     if (in.pressed(kA)) message(history_.redo() ? "Redone" : "Nothing to redo");
     if (in.pressed(kLeft) || in.pressed(kRight)) step_view(in.pressed(kRight) ? 1 : -1);

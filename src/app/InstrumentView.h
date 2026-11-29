@@ -102,11 +102,15 @@ class InstrumentView {
   void set_from_bar(const Row& row, const Rect& bar, int x);
   void draw_browser(Canvas& c, const Rect& r);
   void draw_waveform(Canvas& c, const Rect& r, const SampleData& s, const Track& t);
+  // The sampler's heading, as the synth's engines have theirs: the mode small, SAMPLER large. Returns
+  // the y below it.
+  int draw_sampler_heading(Canvas& c, const Rect& r, const Track& t);
   void draw_kit(Canvas& c, const Rect& r, const Track& t);
   void draw_macro(Canvas& c, const Rect& r, const Track& t);
   void draw_zones(Canvas& c, const Rect& r, const Track& t);
   // While the amp envelope's settings are chosen: its shape, the selected stage marked.
   void draw_adsr(Canvas& c, const Rect& r, const Track& t, ParamId selected);
+  void draw_filter(Canvas& c, const Rect& r, const Track& t, ParamId selected);
   void draw_lpg(Canvas& c, const Rect& r, const Track& t, ParamId selected);
   int audition_note() const;
 

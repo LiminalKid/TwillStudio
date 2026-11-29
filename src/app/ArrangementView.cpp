@@ -232,10 +232,7 @@ void ArrangementView::open_main_menu() {
                     [&app](int, bool) { app.set_dark_mode(!app.dark_mode()); }});
   fields.push_back({"New song names", [&app] { return std::string(app.auto_names() ? "Made up" : "Untitled"); },
                     [&app](int, bool) { app.set_auto_names(!app.auto_names()); }});
-  // Louder playback on a device that plays quietly; renders stay as mixed.
-  fields.push_back({"Output boost",
-                    [&app] { return app.output_boost_db() ? "+" + std::to_string(app.output_boost_db()) + " dB" : std::string("Off"); },
-                    [&app](int step, bool) { app.set_output_boost_db(app.output_boost_db() + 3 * step); }});
+  app.add_output_boost_field(fields);
   if (!app.platform().system_sets_audio_buffer())
     fields.push_back({"Audio buffer", [&app] { return app.audio_buffer_text(); },
                       [&app](int, bool) { app.set_safe_audio(!app.safe_audio()); }});
@@ -277,7 +274,7 @@ void ArrangementView::handle_input() {
   // A: create or select; held: resize (or change engine on the header).
   if (in.pressed(kA)) {
     a_used_ = false;
-    h.begin_group();
+    h.begin_gesture();
     if (cursor_bar_ >= 0 && pi < 0) {
       h.add_clip(track, kBar, cursor_bar_ * kBar);
       app_.message("New clip");
@@ -314,12 +311,12 @@ void ArrangementView::handle_input() {
       a_used_ = true;
     }
   }
-  if (in.released(kA)) h.end_group();
+  if (in.released(kA)) h.end_gesture();
 
   // B: delete; held: move along the track.
   if (in.pressed(kB)) {
     b_used_ = false;
-    h.begin_group();
+    h.begin_gesture();
   }
   if (in.held(kB) && pi >= 0) {
     int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
@@ -341,7 +338,7 @@ void ArrangementView::handle_input() {
   }
   if (in.released(kB)) {
     if (!b_used_ && pi >= 0) remove(track, pi);
-    h.end_group();
+    h.end_gesture();
   }
 
   // Y: duplicate after the clip (the copy plays the same clip). With A held, see above.

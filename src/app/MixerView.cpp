@@ -74,6 +74,7 @@ void MixerView::open_effects() {
                         app.history().set_project_param(id, app.project().mix.get(id) + step * delta);
                       }});
   }
+  app.add_output_boost_field(fields);  // the device's, not the song's: beside the limiter it drives
   app.open_inspector("Effects", std::move(fields));
 }
 

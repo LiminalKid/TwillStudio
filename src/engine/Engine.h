@@ -160,6 +160,7 @@ class Engine {
     float fade = 1;            // a kit slot's decay: the level now, and its fall per grid block
     float fade_per_block = 1;
     int zone = -1;             // a multisample's: its zone in the snapshot track's zones
+    int cut_left = 0;          // cut off for a new note: samples of its fade-out to go (0: not cut)
   };
 
   void apply_command(const Command& c);
@@ -184,6 +185,14 @@ class Engine {
   // A free voice, else the oldest released, else the oldest of all. For a macro note with the
   // synth voices all in use, one of those instead.
   Voice* any_voice(bool synth);
+  // A note cut off for a new one (a track's polyphony, the voice pool, a drum hit again) fades out
+  // over kCutSamples on its own voice, while the new note starts at once on another: no click.
+  // kCutReserve voices beyond the pool are kept for these fades, so there is one even when every
+  // voice is in use.
+  static constexpr int kCutSamples = 240;  // 5 ms
+  static constexpr int kCutReserve = 2;
+  void cut(Voice& v);
+  int max_voices_ = 1;
   int max_synth_voices_ = 0;
   // Round robins: each preset group's turn, and the zone a random one played last, per track.
   static constexpr int kSeqGroups = 32;

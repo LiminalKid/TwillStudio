@@ -594,12 +594,12 @@ void PianoRollView::handle_input() {
   if (in.held(kY) && in.pressed(kA)) {
     y_selected_all_ = true;  // releasing Y mustn't toggle a note or select an area
     a_used_ = true;
-    h.begin_group();  // the release of A ends it
+    h.begin_gesture();  // the release of A ends it
     select_all();
     moved = true;
   } else if (in.pressed(kA)) {
     a_used_ = false;
-    h.begin_group();
+    h.begin_gesture();
     if (const Note* existing = note_under_cursor()) {
       if (!contains(selection_, existing->id)) selection_ = {existing->id};
       last_length_ = existing->length;
@@ -643,12 +643,12 @@ void PianoRollView::handle_input() {
       a_used_ = moved = true;
     }
   }
-  if (in.released(kA)) h.end_group();
+  if (in.released(kA)) h.end_gesture();
 
   // B: delete; held: move.
   if (in.pressed(kB)) {
     b_used_ = false;
-    h.begin_group();
+    h.begin_gesture();
   }
   if (in.held(kB) && !in.pressed(kB)) {
     const int dt = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
@@ -688,7 +688,7 @@ void PianoRollView::handle_input() {
       if (ids.size() > 1) app_.message("Deleted " + std::to_string(ids.size()) + " notes");
       moved = true;
     }
-    h.end_group();
+    h.end_gesture();
   }
 
   // Y: rectangle selection while held; alone, toggle the note under the cursor.

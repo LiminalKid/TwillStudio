@@ -109,6 +109,20 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
   };
   inst.adjust = [&app, track](int step, bool) { app.step_sound(track, step); };
   out.push_back(inst);
+  // Presets: kits on a kit track, sounds on the others.
+  if (has_sound_preset(t)) {
+    const bool kit = is_kit(t);
+    Row load;
+    load.label = kit ? "Load a kit" : "Load a sound preset";
+    load.value = [] { return std::string("press A"); };
+    load.press = [&app, track] { app.open_sound_presets(track); };
+    out.push_back(load);
+    Row save;
+    save.label = kit ? "Save the kit" : "Save as a sound preset";
+    save.value = [] { return std::string("press A"); };
+    save.press = [&app, track] { app.save_sound_preset(track); };
+    out.push_back(save);
+  }
 
 #if TWILL_PLUGINS
   if (t.instrument == InstrumentType::Plugin) {
@@ -243,7 +257,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     if (t.sampler.mode == SamplerMode::Multi) {
       // A multisample: its preset, what's in it, and what of it isn't played.
       Row preset;
-      preset.label = "Preset";
+      preset.label = "Library preset";
       preset.value = [&app, track] {
         const std::string& s = app.project().tracks[size_t(track)].sampler.preset;
         if (s.empty()) return std::string("(none: press A)");
@@ -316,23 +330,6 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
         out.push_back(param_row(kParamSlices, t.sampler.slice_transients ? "Most slices" : nullptr));
       }
     } else {
-      Row factory;
-      factory.label = "Load the factory kit";
-      factory.value = [] { return std::string("press A"); };
-      factory.press = [change, &app, track] {
-        // A kit of samples that differs from the factory one would lose its changes: ask first.
-        const SamplerSettings& now = app.project().tracks[size_t(track)].sampler;
-        SamplerSettings factory_kit = now;
-        load_factory_kit(factory_kit);
-        bool has_samples = false;
-        for (const KitSlot& k : now.kit) has_samples |= !k.sample.empty();
-        if (has_samples && !(factory_kit == now) &&
-            !app.confirm_twice("load the factory kit", "Press A again to replace this kit with the factory kit"))
-          return;
-        change([](Track& tr) { load_factory_kit(tr.sampler); });
-        app.message("Factory kit loaded");
-      };
-      out.push_back(factory);
       Row slot;
       slot.label = "Slot";
       slot.value = [this] {
@@ -424,7 +421,15 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     }
     for (ParamId id : {kParamAttack, kParamDecayTime, kParamSustain, kParamRelease}) out.push_back(param_row(id));
   }
-  for (ParamId id : {kParamFilterType, kParamCutoff, kParamResonance, kParamDrive}) out.push_back(param_row(id));
+  out.push_back(param_row(kParamFilterType));
+  if (t.tone.filter == FilterType::LowHighPass) {  // two cutoffs, no resonance
+    out.push_back(param_row(kParamCutoff, "LP cutoff"));
+    out.push_back(param_row(kParamHpCutoff));
+  } else {
+    out.push_back(param_row(kParamCutoff));
+    out.push_back(param_row(kParamResonance));
+  }
+  out.push_back(param_row(kParamDrive));
   Row voices;
   voices.label = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? "Voices per drum" : "Voices";
   voices.value = [&app, track] { return voices_label(app.project().tracks[size_t(track)].voices); };
@@ -857,6 +862,9 @@ void InstrumentView::draw(Canvas& c) {
   const ParamId selected = sel_ >= 0 && sel_ < int(list.size()) ? list[size_t(sel_)].param : kParamNone;
   if (selected == kParamAttack || selected == kParamDecayTime || selected == kParamSustain || selected == kParamRelease) {
     draw_adsr(c, pic, t, selected);
+  } else if (selected == kParamFilterType || selected == kParamCutoff || selected == kParamResonance ||
+             selected == kParamHpCutoff) {
+    draw_filter(c, pic, t, selected);
   } else if (t.instrument == InstrumentType::Macro && (selected == kParamDecay || selected == kParamLpgColour)) {
     draw_lpg(c, pic, t, selected);
   } else if (t.instrument == InstrumentType::Macro) {
@@ -872,6 +880,7 @@ void InstrumentView::draw(Canvas& c) {
       draw_waveform(c, pic, *s, t);
     } else {
       const Font& sm = Font::get(FontFace::Regular, app_.u(kSmall + 1));
+      draw_sampler_heading(c, pic, t);
       const char* msg = t.sampler.sample.empty() ? "No sample yet" : "Sample not found";
       c.text(sm, pic.x + (pic.w - sm.measure(msg)) / 2, pic.y + pic.h / 2, msg, th.text_secondary);
     }
@@ -1134,6 +1143,99 @@ void InstrumentView::draw_adsr(Canvas& c, const Rect& r, const Track& t, ParamId
   }
 }
 
+// The filter's response, 20 Hz to 20 kHz across and +24 to -48 dB down, from the analog filters the
+// engine's state-variable filters model (12 dB/octave; low + high-pass: one of each at a Q of 0.707).
+void InstrumentView::draw_filter(Canvas& c, const Rect& r, const Track& t, ParamId selected) {
+  const Theme& th = app_.theme();
+  const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kSmall + 1));
+  const Font& value = Font::get(FontFace::CondensedBold, app_.u(kText));
+  const float sp = app_.u(kCapsSpacing);
+  const int x = r.x + int(app_.u(14)), w = r.w - int(app_.u(28));
+  const ToneSettings& tone = t.tone;
+  const FilterType type = tone.filter;
+  std::string head = "FILTER: ";
+  for (char ch : format_param(kParamFilterType, float(type))) head += char(std::toupper(static_cast<unsigned char>(ch)));
+  c.text(label, x, r.y + int(app_.u(24)), head.c_str(), th.text_secondary, sp);
+  Rect g{x, r.y + int(app_.u(40)), w, r.h - int(app_.u(96))};
+  if (g.h < int(app_.u(30))) return;
+  const float fc = cutoff_hz(tone.cutoff), fh = cutoff_hz(tone.hp_cutoff);
+  const float q = 0.5f * std::pow(40.0f, tone.resonance);
+  // |H| of a second-order section at f, its cutoff at fc: low-pass, band-pass (peak 1) or high-pass.
+  auto section = [](float f, float cut, float qq, int kind) {
+    const float u = f / cut, re = 1 - u * u, im = u / qq;
+    const float den = std::sqrt(re * re + im * im);
+    return (kind == 0 ? 1 : kind == 1 ? im : u * u) / std::max(1e-9f, den);
+  };
+  auto gain_db = [&](float f) {
+    float m = 1;
+    switch (type) {
+      case FilterType::Off: break;
+      case FilterType::LowPass: m = section(f, fc, q, 0); break;
+      case FilterType::BandPass: m = section(f, fc, q, 1); break;
+      case FilterType::HighPass: m = section(f, fc, q, 2); break;
+      case FilterType::LowHighPass: m = section(f, fc, 0.7071f, 0) * section(f, fh, 0.7071f, 2); break;
+    }
+    return 20 * std::log10(std::max(1e-6f, m));
+  };
+  const float top_db = 24, bottom_db = -48;
+  auto px_hz = [&](int px) { return 20.0f * std::pow(1000.0f, float(px - g.x) / float(std::max(1, g.w - 1))); };
+  auto hz_px = [&](float hz) { return g.x + int(std::log(hz / 20.0f) / std::log(1000.0f) * float(g.w - 1) + 0.5f); };
+  auto py = [&](float db) {
+    db = std::min(top_db, std::max(bottom_db, db));
+    return float(g.y) + (top_db - db) / (top_db - bottom_db) * float(g.h - 1);
+  };
+  c.fill(g, th.panel);
+  // Grid: 100 Hz, 1 kHz and 10 kHz across; 0 dB down.
+  for (float hz : {100.0f, 1000.0f, 10000.0f}) c.vline(hz_px(hz), g.y, g.bottom(), th.grid_step);
+  const Color col = app_.track_colour(app_.track()), fill = th.track_fill(int(t.colour));
+  for (int px = g.x; px < g.right(); ++px) c.vline(px, int(py(gain_db(px_hz(px)))), g.bottom(), fill);
+  c.hline(g.x, g.right(), int(py(0)), th.grid_step);
+  for (int px = g.x; px + 1 < g.right(); ++px) {
+    const float a = py(gain_db(px_hz(px))), b = py(gain_db(px_hz(px + 1)));
+    c.line(float(px), a, float(px + 1), b, th.text);
+    c.line(float(px), a + 1, float(px + 1), b + 1, th.text);
+  }
+  // The cutoffs, the one being set in the track's colour.
+  const bool two = type == FilterType::LowHighPass;
+  if (type != FilterType::Off) {
+    const bool lp_on = selected == kParamCutoff || (selected == kParamResonance && !two);
+    for (int k = 0; k < 2 * int(app_.u(1)); ++k) c.vline(hz_px(fc) + k, g.y, g.bottom(), lp_on ? col : th.divider);
+    if (two)
+      for (int k = 0; k < 2 * int(app_.u(1)); ++k)
+        c.vline(hz_px(fh) + k, g.y, g.bottom(), selected == kParamHpCutoff ? col : th.divider);
+  }
+  c.stroke_rect(g, 1, th.divider);
+  const char* const marks[] = {"100", "1k", "10k"};
+  const float mhz[] = {100, 1000, 10000};
+  for (int i = 0; i < 3; ++i)
+    c.text(label, hz_px(mhz[i]) + int(app_.u(3)), g.bottom() - int(app_.u(4)), marks[i], th.text_secondary);
+  // The settings under it; the chosen one in ink.
+  struct Item {
+    const char* name;
+    ParamId id;
+    float v;
+  };
+  std::vector<Item> items;
+  if (type == FilterType::Off) {
+    items.push_back({"Filter", kParamFilterType, float(type)});
+  } else if (two) {
+    items = {{"HP", kParamHpCutoff, tone.hp_cutoff}, {"LP", kParamCutoff, tone.cutoff}};
+  } else {
+    items = {{"Cutoff", kParamCutoff, tone.cutoff}, {"Resonance", kParamResonance, tone.resonance}};
+  }
+  const int ly = g.bottom() + int(app_.u(16));
+  const int cw = g.w / int(items.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    const Item& it = items[i];
+    const bool on = it.id == selected;
+    const int cx = g.x + cw * int(i) + cw / 2;
+    const std::string text = type == FilterType::Off ? std::string("Off") : format_param(it.id, it.v);
+    c.text(label, cx - label.measure(it.name) / 2, ly, it.name, on ? th.text : th.text_secondary);
+    const Font& vf = on ? value : label;
+    c.text(vf, cx - vf.measure(text.c_str()) / 2, ly + int(app_.u(16)), text.c_str(), on ? th.text : th.text_secondary);
+  }
+}
+
 void InstrumentView::draw_lpg(Canvas& c, const Rect& r, const Track& t, ParamId selected) {
   const Theme& th = app_.theme();
   const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kSmall + 1));
@@ -1229,17 +1331,32 @@ void InstrumentView::draw_lpg(Canvas& c, const Rect& r, const Track& t, ParamId 
     c.text(f, x, ly + int(app_.u(18)), "Chiptune Arp doesn't use the colour.", th.text_secondary);
 }
 
+int InstrumentView::draw_sampler_heading(Canvas& c, const Rect& r, const Track& t) {
+  // Placed as draw_macro() places the engine's number and name.
+  const Theme& th = app_.theme();
+  const Font& big = Font::get(FontFace::CondensedBold, app_.u(26));
+  const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kText));
+  const int x = r.x + int(app_.u(16));
+  int y = r.y + int(app_.u(26));
+  static const char* const modes[] = {"SINGLE", "SLICES", "KIT", "MULTI"};  // as the Mode row says
+  c.text(label, x, y, modes[std::min(3, int(t.sampler.mode))], th.text_secondary, app_.u(0.6f));
+  y += int(app_.u(30));
+  c.text(big, x, y, "SAMPLER", th.track_ink(int(t.colour)));
+  return y + int(app_.u(10));
+}
+
 void InstrumentView::draw_waveform(Canvas& c, const Rect& r, const SampleData& s, const Track& t) {
   const Theme& th = app_.theme();
   const Font& f = Font::get(FontFace::Regular, app_.u(kSmall + 1));
   const Font& fb = Font::get(FontFace::SemiBold, app_.u(kText));
   const Color col = app_.track_colour(app_.track());
-  Rect wave{r.x + int(app_.u(12)), r.y + int(app_.u(54)), r.w - int(app_.u(24)), r.h - int(app_.u(84))};
-  c.text(fb, wave.x, r.y + int(app_.u(22)), s.name.c_str(), th.text);
+  const int top = draw_sampler_heading(c, r, t) - r.y;
+  Rect wave{r.x + int(app_.u(12)), r.y + top + int(app_.u(54)), r.w - int(app_.u(24)), r.h - top - int(app_.u(84))};
+  c.text(fb, wave.x, r.y + top + int(app_.u(22)), s.name.c_str(), th.text);
   char info[64];
   std::snprintf(info, sizeof info, "%.2f s   %d Hz   %s", s.frames / 48000.0, s.source_rate,
                 s.source_channels == 1 ? "mono" : "stereo");
-  c.text(f, wave.x, r.y + int(app_.u(40)), info, th.text_secondary);
+  c.text(f, wave.x, r.y + top + int(app_.u(40)), info, th.text_secondary);
 
   // Peaks per column, cached.
   if (wave_for_ != &s || wave_width_ != wave.w) {
