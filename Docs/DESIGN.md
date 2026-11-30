@@ -538,6 +538,45 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   setting. Loading is one undoable edit and plays a note; the list stays open to try the next. A
   kit's list starts with the factory kit (this replaced the "Load the factory kit" row). A track
   still called "Track N" takes the preset's name. Saving over a different preset asks first.
+- *As built (after 0.8.1):* the sampler's four modes are four entries of the **Engine** row, after the
+  synth engines: **Sampler** (Single), **Slicer**, **Drum kit** and **Multisampler**, each with its own
+  heading ("ENGINE 25".."ENGINE 28" and its name) over its picture; the Mode row is gone. Underneath
+  it is still one instrument with one set of sampler settings and `SamplerMode` (the file is
+  unchanged), so stepping between them keeps the sample, the pads and the preset. Choosing Drum kit
+  on a track whose pads are all empty loads the factory kit (one undoable edit with the change).
+  Pads too short for a number and two lines of name (a 640x480 screen) show only the name; empty pads
+  keep their number. A rule under "Save as a sound preset" / "Save the kit" ends the top group of rows.
+- *As built (after 0.8.1):* each kit pad has its own **Slot reverb**, **Slot delay** and **Slot chorus**
+  sends (0-100%, track chunk version 12), added to the track's sends (capped at 100%) for that drum's
+  voices only: a snare to the reverb with the kick dry. They're kept in kits and sound presets; not
+  automatable or modulated (sixteen pads' worth would crowd those lists).
+- *As built (after 0.8.1):* **Delay time** runs from 1/32 to a bar: 1/32, 1/16, 1/8 T, 1/8, 1/8 dotted,
+  1/4, 1/4 dotted, 1/2, 1 bar (a bar from the time signature: 3 beats in 3/4). PROJ version 9; older
+  songs' settings and lanes are moved onto the same times when loaded. The ring is 8 s, a bar of 4/4
+  down to 30 BPM; a longer bar is held to it. It is no longer cleared when the delay sleeps (its
+  content is below -140 dB, and clearing 4.6 MB would hold up the audio thread).
+- *As built (after 0.8.1):* the delay's first echo is in the centre; from the second the echoes
+  ping-pong (left first) as far apart as **Delay width** says (Mix effects panel and automation
+  lanes; 0% all in the centre, 100% hard left and right; 70% for a new song, 100% for songs from
+  before, PROJ version 8). Each echo is panned at constant power, so the width doesn't change how
+  loud the echoes are. The ring holds three channels (the first echo, left, right), each with the
+  same low-pass in its feedback.
+- *As built (after 0.8.1):* the reverb keeps its tail in floats (engine/SendReverb.h, the same
+  design with its delay memory's format as a template parameter), so it fades smoothly; the
+  original kept it at 12 bits, which turned the tail grainy from about 1.5 s and cut it off at about
+  3.3 s (default size). **Reverb type** in the Mix's effects panel: *Clean* (the default, and what
+  songs from before load as) or *Lo-fi* (the 12-bit original). PROJ version 7. Switching starts the
+  other one empty. The clean tail sleeps later (about 9 s after a sound at the default size); on the
+  Mac it costs a little less than the 12-bit one (3.9 against 5.2 us a 256-frame block).
+- *As built (after 0.8.1):* a track's **Timing** (Sound page, after Voices; MIDI out tracks too):
+  -250..+250 ms, shown as "On the beat", "30 ms early" or "30 ms late". The notes stay where they
+  are; the engine looks that much ahead of (early) or behind (late) the transport for that track's
+  notes, so a slow-starting sample can land on the beat. In milliseconds rather than ticks, so it
+  stays right at any tempo. Part of the sound (kept in sound presets and kits; track chunk version
+  13). Early: a note at the point where playback starts plays at once. Looping: an early track's
+  notes just after the loop start play before the wrap, a late track's from the loop's end after
+  it; on the first pass a late track plays nothing from before the start. Notes played live and
+  automation lanes are not moved. The offset is held to half the loop's length.
 - *As built (0.8.1):* a note cut off for a new one (a track's polyphony, a one-voice sampler track,
   a drum hit again, the engine's voice pool) fades out over 5 ms on its own voice while the new note
   starts at once on another; the engine keeps 2 voices beyond its pool for these fades. A one-voice

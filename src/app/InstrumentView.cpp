@@ -100,6 +100,17 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     f(copy);
     app.history().change_track(track, copy);
   };
+  // When the notes play against the beat: early for a sound that's slow to start.
+  Row timing;
+  timing.label = "Timing";
+  timing.value = [&app, track] { return timing_label(app.project().tracks[size_t(track)].timing_ms); };
+  timing.fraction = [&app, track] {
+    return (app.project().tracks[size_t(track)].timing_ms + kTimingMs) / float(2 * kTimingMs);
+  };
+  timing.adjust = [change](int step, bool coarse) {
+    change([=](Track& tr) { tr.timing_ms = std::max(-kTimingMs, std::min(kTimingMs, tr.timing_ms + step * (coarse ? 10 : 1))); });
+  };
+  timing.reset = [change] { change([](Track& tr) { tr.timing_ms = 0; }); };
 
   Row inst;
   inst.label = "Engine";  // the synth's engines, then Sampler, then MIDI out
@@ -121,6 +132,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     save.label = kit ? "Save the kit" : "Save as a sound preset";
     save.value = [] { return std::string("press A"); };
     save.press = [&app, track] { app.save_sound_preset(track); };
+    save.rule_after = true;  // the sound's own settings start below
     out.push_back(save);
   }
 
@@ -209,6 +221,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       cc.reset = [change, which] { change([which](Track& tr) { tr.midi_cc[which] = which == 0 ? 1 : 74; }); };
       out.push_back(cc);
     }
+    out.push_back(timing);
     Row devices;
     devices.label = "Devices";
     devices.value = [&app] { return app.platform().midi() ? app.platform().midi()->describe() : std::string("none"); };
@@ -253,7 +266,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     else
       for (ParamId id : {kParamDecay, kParamLpgColour}) out.push_back(param_row(id));
   } else {
-    out.push_back(param_row(kParamSamplerMode));
+    // The mode is the Engine row's choice (Sampler, Slicer, Drum kit, Multisampler): no row of its own.
     if (t.sampler.mode == SamplerMode::Multi) {
       // A multisample: its preset, what's in it, and what of it isn't played.
       Row preset;
@@ -418,6 +431,29 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       };
       decay.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].decay = 1; }); };
       out.push_back(decay);
+      // This drum's own sends, on top of the track's (the Mix screen's): a snare to the reverb, say.
+      for (SlotField f : {SlotField{"Slot reverb", &KitSlot::send_reverb, 0, 1, 0.02f},
+                          SlotField{"Slot delay", &KitSlot::send_delay, 0, 1, 0.02f},
+                          SlotField{"Slot chorus", &KitSlot::send_chorus, 0, 1, 0.02f}}) {
+        Row r;
+        r.label = f.label;
+        r.value = [&app, track, k, f] {
+          const float v = app.project().tracks[size_t(track)].sampler.kit[k].*(f.member);
+          if (v <= 0) return std::string("Off");
+          char b[24];
+          std::snprintf(b, sizeof b, "%.0f%%", v * 100);
+          return std::string(b);
+        };
+        r.fraction = [&app, track, k, f] { return app.project().tracks[size_t(track)].sampler.kit[k].*(f.member); };
+        r.adjust = [change, k, f](int step, bool coarse) {
+          change([&](Track& tr) {
+            float& v = tr.sampler.kit[k].*(f.member);
+            v = std::max(f.lo, std::min(f.hi, v + step * f.step * (coarse ? 5 : 1)));
+          });
+        };
+        r.reset = [change, k, f] { change([k, f](Track& tr) { tr.sampler.kit[k].*(f.member) = 0; }); };
+        out.push_back(r);
+      }
     }
     for (ParamId id : {kParamAttack, kParamDecayTime, kParamSustain, kParamRelease}) out.push_back(param_row(id));
   }
@@ -438,6 +474,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     app.history().set_track_flags(track, tr.mute, tr.solo, tr.voices + step);
   };
   out.push_back(voices);
+  out.push_back(timing);
 
   // Modulators.
   const std::vector<ParamId> dests = mod_destinations(t.instrument);
@@ -834,6 +871,7 @@ void InstrumentView::draw(Canvas& c) {
       c.fill(bar, sel ? th.text_secondary : th.grid_bar);
       c.fill(Rect{bar.x, bar.y, int(bw * fr), bar.h}, col);
     }
+    if (row.rule_after) c.fill(Rect{rr.x, y + row_h - 1, rr.w, std::max(1, int(app_.u(1)))}, th.text);
   }
   if (y < list_r.bottom()) c.fill(Rect{list_r.x, y, list_r.w, list_r.bottom() - y}, th.background);
   c.fill(Rect{list_r.right(), content.y, std::max(1, int(app_.u(1))), content.h}, th.text);
@@ -869,10 +907,12 @@ void InstrumentView::draw(Canvas& c) {
     draw_lpg(c, pic, t, selected);
   } else if (t.instrument == InstrumentType::Macro) {
     draw_macro(c, pic, t);
-  } else if (t.sampler.mode == SamplerMode::Kit) {
-    draw_kit(c, pic, t);
-  } else if (t.sampler.mode == SamplerMode::Multi) {
-    draw_zones(c, pic, t);
+  } else if (t.sampler.mode == SamplerMode::Kit || t.sampler.mode == SamplerMode::Multi) {
+    // Its heading, as every engine has, and the pads or the zones below it.
+    const int top = draw_sampler_heading(c, pic, t);
+    const Rect below{pic.x, top, pic.w, pic.bottom() - top};
+    if (t.sampler.mode == SamplerMode::Kit) draw_kit(c, below, t);
+    else draw_zones(c, below, t);
   } else {
     std::shared_ptr<const SampleData> s = t.sampler.sample.empty() ? nullptr : app_.load_sample(t.sampler.sample);
     if (s) {
@@ -1338,10 +1378,12 @@ int InstrumentView::draw_sampler_heading(Canvas& c, const Rect& r, const Track& 
   const Font& label = Font::get(FontFace::CondensedSemiBold, app_.u(kText));
   const int x = r.x + int(app_.u(16));
   int y = r.y + int(app_.u(26));
-  static const char* const modes[] = {"SINGLE", "SLICES", "KIT", "MULTI"};  // as the Mode row says
-  c.text(label, x, y, modes[std::min(3, int(t.sampler.mode))], th.text_secondary, app_.u(0.6f));
+  // Its place in the Engine row's list, and its name there (Sampler, Slicer, Drum kit, Multisampler).
+  char num[16];
+  std::snprintf(num, sizeof num, "ENGINE %d", App::sound_index(t) + 1);
+  c.text(label, x, y, num, th.text_secondary, app_.u(0.6f));
   y += int(app_.u(30));
-  c.text(big, x, y, "SAMPLER", th.track_ink(int(t.colour)));
+  c.text(big, x, y, caps(App::sound_name(t)).c_str(), th.track_ink(int(t.colour)));
   return y + int(app_.u(10));
 }
 
@@ -1411,13 +1453,17 @@ void InstrumentView::draw_kit(Canvas& c, const Rect& r, const Track& t) {
   const int cw = (r.w - 2 * pad - (cols - 1) * gap) / cols, ch = (r.h - 2 * pad - (rows - 1) * gap) / rows;
   const Color fill = th.track_fill(int(t.colour)), ink = th.track_ink(int(t.colour));
   const int line_h = int(app_.u(13));
+  const bool numbers = ch >= int(app_.u(16)) + 2 * line_h + int(app_.u(4));
   for (int i = 0; i < kKitSlots; ++i) {
     const int cx = r.x + pad + (i % cols) * (cw + gap), cy = r.y + pad + (i / cols) * (ch + gap);
     Rect cell{cx, cy, cw, ch};
     const bool has = !t.sampler.kit[i].sample.empty();
     if (has) c.fill(cell, fill);
     else c.stroke_rect(cell, std::max(1, int(app_.u(1))), th.divider);
-    c.text(fb, cx + app_.u(5), cy + int(app_.u(16)), std::to_string(i + 1).c_str(), has ? ink : th.text_secondary);
+    // The pad's number, unless the pad is too short for it and two lines of name (a small screen):
+    // then a pad with a drum shows only its name (the Slot row says the selected pad's number).
+    if (!has || numbers)
+      c.text(fb, cx + app_.u(5), cy + int(app_.u(16)), std::to_string(i + 1).c_str(), has ? ink : th.text_secondary);
     if (has) {
       std::string name = file_name(t.sampler.kit[i].sample);
       name = caps(name.substr(0, name.find_last_of('.')));

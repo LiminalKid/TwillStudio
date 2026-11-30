@@ -8,7 +8,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 6, kTrakVersion = 11, kClipVersion = 2;
+constexpr uint16_t kProjVersion = 9, kTrakVersion = 13, kClipVersion = 2;
 
 class Writer {
  public:
@@ -122,6 +122,8 @@ std::vector<uint8_t> save_project(const Project& p) {
   w.f32(p.mix.comp_ratio);
   w.f32(p.mix.comp_release);
   w.u8(p.mix.limiter);  // version 6
+  w.u8(p.mix.reverb_lofi);  // version 7
+  w.f32(p.mix.delay_width);  // version 8
   w.end_chunk(c);
 
   for (const Track& t : p.tracks) {
@@ -186,6 +188,9 @@ std::vector<uint8_t> save_project(const Project& p) {
     w.u8(uint8_t(t.macro.arp_rate));                        // version 9
     w.str(t.sampler.preset);                                 // version 10
     w.f32(t.tone.hp_cutoff);                                 // version 11
+    for (const KitSlot& k : t.sampler.kit)                   // version 12
+      for (float v : {k.send_chorus, k.send_delay, k.send_reverb}) w.f32(v);
+    w.i32(t.timing_ms);                                      // version 13
     w.end_chunk(c);
   }
 #if TWILL_PLUGINS
@@ -286,6 +291,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   Project p;
   p.tracks.clear();
   bool have_proj = false;
+  uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
 #endif
@@ -301,6 +307,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
 
     if (std::memcmp(tag, "PROJ", 4) == 0) {
       const uint16_t version = r.u16();  // each version appends fields to the previous one
+      proj_version = version;
       p.name = r.str();
       p.tempo = r.f32();
       p.time_sig_num = r.u8();
@@ -324,6 +331,8 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (version >= 5)
         for (float* v : {&p.mix.comp_threshold, &p.mix.comp_ratio, &p.mix.comp_release}) *v = r.f32();
       if (version >= 6) p.mix.limiter = r.u8() != 0;
+      if (version >= 7) p.mix.reverb_lofi = r.u8() != 0;
+      p.mix.delay_width = version >= 8 ? std::max(0.0f, std::min(1.0f, r.f32())) : 1.0f;
       have_proj = true;
     } else if (std::memcmp(tag, "TRAK", 4) == 0) {
       Track t;
@@ -403,6 +412,10 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (version >= 9) t.macro.arp_rate = ArpRate(std::min<uint8_t>(r.u8(), kNumArpRates - 1));
       if (version >= 10) t.sampler.preset = r.str();
       if (version >= 11) t.tone.hp_cutoff = std::max(0.0f, std::min(1.0f, r.f32()));
+      if (version >= 12)
+        for (KitSlot& k : t.sampler.kit)
+          for (float* v : {&k.send_chorus, &k.send_delay, &k.send_reverb}) *v = std::max(0.0f, std::min(1.0f, r.f32()));
+      if (version >= 13) t.timing_ms = std::max(-kTimingMs, std::min(kTimingMs, int(r.i32())));
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
     } else if (std::memcmp(tag, "CLIP", 4) == 0) {
       Clip cl;
@@ -472,6 +485,14 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   if (!have_proj) {
     error = "project file has no project settings";
     return false;
+  }
+  if (proj_version < 9) {  // seven delay times then, 1/16 to 1/2: the same times among today's nine
+    auto move = [](float v) { return float(std::max(0, std::min(6, int(v * 6 + 0.5f))) + 1) / (kDelayDivisions - 1); };
+    p.mix.delay_time = move(p.mix.delay_time);
+    for (Clip& cl : p.clips)
+      for (Lane& lane : cl.lanes)
+        if (lane.param == kParamDelayTime)
+          for (LanePoint& pt : lane.points) pt.value = move(pt.value);
   }
 #if TWILL_PLUGINS
   for (auto& [track, pl] : plugs)

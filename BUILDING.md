@@ -114,6 +114,20 @@ GitHub's AArch64 Linux machines for every push to `main`. A version tag publishe
    (channels `web`, `portmaster`, `nextui-pak` and `trimui-stock`), when the repository has the secret
    `BUTLER_API_KEY`.
 
+## The cheat sheet
+
+`Docs/cheatsheet/cheatsheet.html` is a one-page summary of the whole app. `tools/make-cheatsheet.sh`
+builds it in `build/cheatsheet`: the page, fresh screenshots of the demo song (`twill_screens`, a
+desktop tool that needs zlib) and `Twill-Studio-Cheat-Sheet.pdf`, printed by a headless Chrome or
+Chromium on one US Letter landscape page:
+
+    cmake --build build/macos --target twill_screens
+    tools/make-cheatsheet.sh build/macos
+
+Every package includes the PDF (a warning without it, an error in CI), each release attaches it, and
+the website shows the page as `cheatsheet/`. Update its text when a change adds or alters a control or
+a setting it lists; the screenshots update themselves.
+
 ## The website
 
 `site/` holds the landing page; `tools/make-site.sh` puts it together with the fonts, the logo and

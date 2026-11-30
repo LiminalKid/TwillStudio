@@ -203,6 +203,11 @@ void Engine::apply_command(const Command& c) {
             r = (rng_ >> 8) / float(1 << 24) * 2 - 1;
           }
       }
+      if (!playing_.load()) {
+        started_at_ = tick_;
+        first_block_ = true;
+        looped_ = false;
+      }
       playing_.store(true);
       anchor_tick_ = tick_;
       anchor_clock_ = clock_;
@@ -220,6 +225,9 @@ void Engine::apply_command(const Command& c) {
       reset_midi_cc();
       tick_ = anchor_tick_ = c.value;
       anchor_clock_ = clock_;
+      started_at_ = tick_;
+      first_block_ = true;
+      looped_ = false;
       position_.store(Tick(tick_));
   elapsed_ticks_.store(elapsed_, std::memory_order_relaxed);
       break;
@@ -377,6 +385,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
   const Settings s = locked(t, n);
   const SnapSampler& sm = s.sampler;
   v.pan = 0;
+  v.send_add[0] = v.send_add[1] = v.send_add[2] = 0;
   v.choke = 0;
   v.fade = 1;
   v.fade_per_block = 1;
@@ -436,6 +445,9 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
       semitones = sm.kit[i].tune + sm.fine;
       v.gain *= sm.kit[i].level;
       v.pan = sm.kit[i].pan;
+      v.send_add[0] = sm.kit[i].send_chorus;
+      v.send_add[1] = sm.kit[i].send_delay;
+      v.send_add[2] = sm.kit[i].send_reverb;
       v.choke = sm.kit[i].choke;
       if (const float secs = kit_decay_seconds(sm.kit[i].decay); secs > 0)
         v.fade_per_block = std::pow(0.001f, float(kSubBlock) / (secs * float(kSampleRate)));  // -60 dB in secs
@@ -668,24 +680,50 @@ void Engine::start_note(int track, const Note& n, double tps) {
 
 void Engine::schedule(double t0, double t1) {
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
+  const bool loop = snap_->loop && snap_->loop_end > snap_->loop_start;
+  const double ls = snap_->loop_start, le = snap_->loop_end;
   for (int ti = 0; ti < int(snap_->tracks.size()); ++ti) {
     const SnapTrack& t = snap_->tracks[size_t(ti)];
     if (!t.audible) continue;
-    for (const SnapPlacement& pl : t.placements) {
-      if (pl.start >= t1) break;  // placements are sorted by start
-      double a = std::max(t0, double(pl.start)), b = std::min(t1, double(pl.start + pl.length));
-      if (a >= b) continue;
-      // Into clip time, looping the clip.
-      const double len = pl.clip->length;
-      double la = std::fmod(a - pl.start + pl.offset, len), lb = la + (b - a);
-      double segments[2][2] = {{la, std::min(lb, len)}, {0, lb - len}};
-      for (auto& seg : segments) {
-        if (seg[1] <= seg[0]) continue;
-        const auto& notes = pl.clip->notes;
-        auto it = std::lower_bound(notes.begin(), notes.end(), seg[0],
-                                   [](const Note& n, double s) { return n.start < s; });
-        for (; it != notes.end() && it->start < seg[1]; ++it) start_note(ti, *it, tps);
-      }
+    // How far ahead of the transport this track's notes are found: early is ahead, late behind.
+    double lead = -t.timing_ms * 0.001 * kSampleRate * tps;
+    if (loop) lead = std::max(-(le - ls) / 2, std::min((le - ls) / 2, lead));
+    if (lead == 0) {
+      schedule_track(ti, t0, t1, tps);
+      continue;
+    }
+    double a = first_block_ && lead > 0 ? t0 : t0 + lead, b = t1 + lead;
+    if (loop && lead > 0 && t0 < le && b > le) {
+      // Early, near the loop's end: the notes just after the loop's start, ahead of the wrap.
+      if (a < le) schedule_track(ti, a, le, tps);
+      schedule_track(ti, ls + std::max(0.0, a - le), ls + (b - le), tps);
+    } else if (loop && lead < 0 && looped_ && t0 >= ls && a < ls) {
+      // Late, just after the wrap: the notes from the loop's end.
+      schedule_track(ti, le - (ls - a), std::min(le, le - (ls - b)), tps);
+      if (b > ls) schedule_track(ti, ls, b, tps);
+    } else {
+      if (lead < 0 && !looped_) a = std::max(a, started_at_);  // nothing from before the start
+      if (a < b) schedule_track(ti, a, b, tps);
+    }
+  }
+}
+
+void Engine::schedule_track(int ti, double t0, double t1, double tps) {
+  const SnapTrack& t = snap_->tracks[size_t(ti)];
+  for (const SnapPlacement& pl : t.placements) {
+    if (pl.start >= t1) break;  // placements are sorted by start
+    double a = std::max(t0, double(pl.start)), b = std::min(t1, double(pl.start + pl.length));
+    if (a >= b) continue;
+    // Into clip time, looping the clip.
+    const double len = pl.clip->length;
+    double la = std::fmod(a - pl.start + pl.offset, len), lb = la + (b - a);
+    double segments[2][2] = {{la, std::min(lb, len)}, {0, lb - len}};
+    for (auto& seg : segments) {
+      if (seg[1] <= seg[0]) continue;
+      const auto& notes = pl.clip->notes;
+      auto it = std::lower_bound(notes.begin(), notes.end(), seg[0],
+                                 [](const Note& n, double s) { return n.start < s; });
+      for (; it != notes.end() && it->start < seg[1]; ++it) start_note(ti, *it, tps);
     }
   }
 }
@@ -990,6 +1028,8 @@ void Engine::render_block(float* out, int frames) {
       double t0 = tick_, t1 = anchor_tick_ + double(block_end - anchor_clock_) * tps;
       if (snap_->loop && t0 < snap_->loop_end && t1 >= snap_->loop_end) {
         schedule(t0, snap_->loop_end);
+        first_block_ = false;
+        looped_ = true;
         t1 = snap_->loop_start + (t1 - snap_->loop_end);
         anchor_tick_ = t1;
         anchor_clock_ = block_end;
@@ -997,6 +1037,7 @@ void Engine::render_block(float* out, int frames) {
       } else {
         schedule(t0, t1);
       }
+      first_block_ = false;
       tick_ = t1;
       elapsed_ += kSubBlock * tps;
     }
@@ -1075,6 +1116,10 @@ void Engine::render_block(float* out, int frames) {
         if (lv.id == kParamSendDelay) send_d = lv.value;
         if (lv.id == kParamSendReverb) send_r = lv.value;
       }
+      // A kit drum's own sends on top (zero for every other voice).
+      send_c = std::min(1.0f, send_c + v.send_add[0]);
+      send_d = std::min(1.0f, send_d + v.send_add[1]);
+      send_r = std::min(1.0f, send_r + v.send_add[2]);
       float pitch_offset = 0;
       for (int m = 0; m < kModulators; ++m) {
         const Modulator& mod = t.mods[m];
@@ -1234,7 +1279,7 @@ void Engine::render_block(float* out, int frames) {
 
     // Effects returns. They run every block (their tails keep ringing after a send goes to zero);
     // with nothing sent their output is exactly zero.
-    effects_->process(mix_, float(tempo()), bus_chorus, bus_delay, bus_reverb, out + 2 * pos, n);
+    effects_->process(mix_, float(tempo()), bus_chorus, bus_delay, bus_reverb, out + 2 * pos, n, snap_->bar_beats);
 
     // The sample browser's preview, straight to the output.
     if (preview_) {

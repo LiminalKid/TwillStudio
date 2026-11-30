@@ -60,8 +60,10 @@ const std::vector<ParamInfo> kMasterParams = {
 const std::vector<ParamInfo> kEffectParams = {
     {kParamReverbSize, "Reverb size", 0, 1, 0.6f, false},
     {kParamReverbTone, "Reverb tone", 0, 1, 0.5f, false},
-    {kParamDelayTime, "Delay time", 0, 1, 0.5f, false},
+    {kParamReverbLofi, "Reverb type", 0, 1, 0, true},
+    {kParamDelayTime, "Delay time", 0, 1, 0.625f, false},
     {kParamDelayFeedback, "Delay feedback", 0, 1, 0.4f, false},
+    {kParamDelayWidth, "Delay width", 0, 1, 0.7f, false},
     {kParamChorusRate, "Chorus rate", 0, 1, 0.3f, false},
     {kParamChorusDepth, "Chorus depth", 0, 1, 0.5f, false},
     {kParamCompThreshold, "Comp threshold", 0, 1, 0, false},
@@ -141,7 +143,7 @@ bool MixSettings::operator==(const MixSettings& o) const {
          reverb_size == o.reverb_size && reverb_tone == o.reverb_tone && delay_time == o.delay_time &&
          delay_feedback == o.delay_feedback && chorus_rate == o.chorus_rate && chorus_depth == o.chorus_depth &&
          comp_threshold == o.comp_threshold && comp_ratio == o.comp_ratio && comp_release == o.comp_release &&
-         limiter == o.limiter;
+         limiter == o.limiter && reverb_lofi == o.reverb_lofi && delay_width == o.delay_width;
 }
 
 float MixSettings::get(ParamId id) const {
@@ -154,12 +156,14 @@ float MixSettings::get(ParamId id) const {
     case kParamReverbTone: return reverb_tone;
     case kParamDelayTime: return delay_time;
     case kParamDelayFeedback: return delay_feedback;
+    case kParamDelayWidth: return delay_width;
     case kParamChorusRate: return chorus_rate;
     case kParamChorusDepth: return chorus_depth;
     case kParamCompThreshold: return comp_threshold;
     case kParamCompRatio: return comp_ratio;
     case kParamCompRelease: return comp_release;
     case kParamLimiter: return limiter ? 1.0f : 0.0f;
+    case kParamReverbLofi: return reverb_lofi ? 1.0f : 0.0f;
     default: return 0;
   }
 }
@@ -175,14 +179,32 @@ void MixSettings::set(ParamId id, float v) {
     case kParamReverbTone: reverb_tone = v; break;
     case kParamDelayTime: delay_time = v; break;
     case kParamDelayFeedback: delay_feedback = v; break;
+    case kParamDelayWidth: delay_width = v; break;
     case kParamChorusRate: chorus_rate = v; break;
     case kParamChorusDepth: chorus_depth = v; break;
     case kParamCompThreshold: comp_threshold = v; break;
     case kParamCompRatio: comp_ratio = v; break;
     case kParamCompRelease: comp_release = v; break;
     case kParamLimiter: limiter = v > 0.5f; break;
+    case kParamReverbLofi: reverb_lofi = v > 0.5f; break;
     default: break;
   }
+}
+
+int delay_division(float v) {
+  return std::max(0, std::min(kDelayDivisions - 1, int(v * (kDelayDivisions - 1) + 0.5f)));
+}
+
+float delay_division_beats(int division, float bar_beats) {
+  static const float beats[kDelayDivisions - 1] = {0.125f, 0.25f, 1.0f / 3, 0.5f, 0.75f, 1, 1.5f, 2};
+  const int d = std::max(0, std::min(kDelayDivisions - 1, division));
+  return d == kDelayDivisions - 1 ? bar_beats : beats[d];
+}
+
+const char* delay_division_name(int division) {
+  static const char* const names[kDelayDivisions] = {"1/32", "1/16", "1/8 T", "1/8", "1/8 dotted",
+                                                     "1/4", "1/4 dotted", "1/2", "1 bar"};
+  return names[std::max(0, std::min(kDelayDivisions - 1, division))];
 }
 
 float cutoff_hz(float v) { return 20.0f * std::pow(1000.0f, std::min(1.0f, std::max(0.0f, v))); }
@@ -223,6 +245,7 @@ std::string format_param(ParamId id, float v) {
     case kParamSliceMode: return v > 0.5f ? "At transients" : "Equal";
     case kParamLoopMode: return v < 0.5f ? "Off" : v < 1.5f ? "Forward" : "Ping-pong";
     case kParamReverse: case kParamLimiter: return v > 0.5f ? "On" : "Off";
+    case kParamReverbLofi: return v > 0.5f ? "Lo-fi" : "Clean";
     case kParamFilterType:
       return v < 0.5f ? "Off" : v < 1.5f ? "Low-pass" : v < 2.5f ? "Band-pass" : v < 3.5f ? "High-pass" : "Low + high-pass";
     case kParamAmpMode: return v < 0.5f ? "Low-pass gate" : "ADSR";
@@ -243,10 +266,7 @@ std::string format_param(ParamId id, float v) {
     case kParamPan: std::snprintf(b, sizeof b, "%+.0f", v * 100); return b;
     case kParamEqLow: case kParamEqMid: case kParamEqHigh:
       std::snprintf(b, sizeof b, "%+.1f dB", v * 12); return b;
-    case kParamDelayTime: {
-      static const char* const names[] = {"1/16", "1/8 T", "1/8", "1/8 dotted", "1/4", "1/4 dotted", "1/2"};
-      return names[std::max(0, std::min(6, int(v * 6 + 0.5f)))];
-    }
+    case kParamDelayTime: return delay_division_name(delay_division(v));
     case kParamFmAmount: case kParamTimbreAmount: case kParamMorphAmount:
       std::snprintf(b, sizeof b, "%+.0f%%", v * 100); return b;
     default: std::snprintf(b, sizeof b, "%.0f%%", v * 100); return b;
@@ -419,9 +439,9 @@ void Lane::remove_point(Tick t) {
 }
 
 const std::vector<ParamId>& mix_automatable_params() {
-  static const std::vector<ParamId> v = {kParamReverbSize, kParamReverbTone, kParamDelayTime, kParamDelayFeedback,
-                                         kParamChorusRate, kParamChorusDepth, kParamEqLow, kParamEqMid,
-                                         kParamEqHigh, kParamMasterLevel};
+  static const std::vector<ParamId> v = {kParamReverbSize,   kParamReverbTone, kParamDelayTime, kParamDelayFeedback,
+                                         kParamDelayWidth,   kParamChorusRate, kParamChorusDepth, kParamEqLow,
+                                         kParamEqMid,        kParamEqHigh,     kParamMasterLevel};
   return v;
 }
 
@@ -581,7 +601,13 @@ void copy_sound(const Track& from, Track& to) {
   to.macro = from.macro;
   to.sampler = from.sampler;
   to.tone = from.tone;
+  to.timing_ms = from.timing_ms;
   std::copy(std::begin(from.mods), std::end(from.mods), std::begin(to.mods));
+}
+
+std::string timing_label(int ms) {
+  if (ms == 0) return "On the beat";
+  return std::to_string(ms < 0 ? -ms : ms) + (ms < 0 ? " ms early" : " ms late");
 }
 
 bool has_sound_preset(const Track& t) {
@@ -594,6 +620,7 @@ bool Track::operator==(const Track& o) const {
   return name == o.name && colour == o.colour && instrument == o.instrument && voices == o.voices &&
          macro == o.macro && sampler == o.sampler && tone == o.tone && level == o.level && pan == o.pan &&
          send_chorus == o.send_chorus && send_delay == o.send_delay && send_reverb == o.send_reverb &&
+         timing_ms == o.timing_ms &&
          std::equal(std::begin(mods), std::end(mods), std::begin(o.mods)) && midi_channel == o.midi_channel &&
          midi_cc[0] == o.midi_cc[0] && midi_cc[1] == o.midi_cc[1] &&
 #if TWILL_PLUGINS

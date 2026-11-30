@@ -156,9 +156,9 @@ class App {
   // A track's sound, as one list: the macro oscillator's engines, then the sampler, then MIDI out.
   // "Engine" in the app means a place in this list.
 #if TWILL_PLUGINS
-  static constexpr int kNumSounds = PlaitsVoice::kNumEngines + 3;  // ... MIDI out, Plugin
+  static constexpr int kNumSounds = PlaitsVoice::kNumEngines + 6;  // the synths, the 4 samplers, MIDI out, Plugin
 #else
-  static constexpr int kNumSounds = PlaitsVoice::kNumEngines + 2;
+  static constexpr int kNumSounds = PlaitsVoice::kNumEngines + 5;  // the synths, the 4 samplers, MIDI out
 #endif
   static int sound_index(const Track& t);
   static const char* sound_name(const Track& t);

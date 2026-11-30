@@ -178,6 +178,60 @@ void test_loop_region() {
               (unsigned long long)rec.ons[i].sample, (unsigned long long)want[i]);
 }
 
+// A track's timing plays its notes early or late, in ms (at 120 BPM, 50 ms is 2400 samples). Early,
+// a note at the start point can't sound before Play, so it plays at once.
+void test_track_timing() {
+  for (int ms : {-50, 50}) {
+    twill::Project p = make_project();
+    p.tracks[0].timing_ms = ms;
+    p.clips[0].notes = {note_at(0), note_at(Q), note_at(2 * Q)};
+    Recorder rec;
+    render(p, 1.5f, &rec);
+    const double d = ms * 48.0;
+    std::vector<double> want = {std::max(0.0, d), 24000 + d, 48000 + d};
+    CHECK_MSG(rec.ons.size() == want.size(), "%d ms: %zu notes", ms, rec.ons.size());
+    for (size_t i = 0; i < std::min(want.size(), rec.ons.size()); ++i)
+      CHECK_MSG(near_exact(rec.ons[i].sample, want[i]), "%d ms: note %zu at %llu, want %.0f", ms, i,
+                (unsigned long long)rec.ons[i].sample, want[i]);
+  }
+}
+
+// In a loop, an early track's first note comes ahead of the wrap, and a late track's last note
+// after it. On the first pass a late track plays nothing from before the start.
+void test_track_timing_in_loop() {
+  {
+    twill::Project p = make_project();
+    p.loop = true;
+    p.loop_start = 0;
+    p.loop_end = 4 * Q;
+    p.tracks[0].timing_ms = -50;
+    p.clips[0].notes = {note_at(0), note_at(3 * Q)};
+    Recorder rec;
+    render(p, 4.5f, &rec);
+    std::vector<double> want = {0, 69600, 93600, 165600, 189600};
+    CHECK_MSG(rec.ons.size() == want.size(), "early: %zu notes", rec.ons.size());
+    for (size_t i = 0; i < std::min(want.size(), rec.ons.size()); ++i)
+      CHECK_MSG(near_exact(rec.ons[i].sample, want[i]), "early: note %zu at %llu, want %.0f", i,
+                (unsigned long long)rec.ons[i].sample, want[i]);
+  }
+  {
+    twill::Project p = make_project();
+    p.loop = true;
+    p.loop_start = 0;
+    p.loop_end = 4 * Q;
+    p.tracks[0].timing_ms = 50;
+    p.clips[0].notes = {note_at(0, 60), note_at(4 * Q - Q / 16, 62, Q / 32)};  // 1500 samples before the end
+    Recorder rec;
+    render(p, 2.1f, &rec);
+    std::vector<double> want = {2400, 96900, 98400};
+    CHECK_MSG(rec.ons.size() == want.size(), "late: %zu notes", rec.ons.size());
+    for (size_t i = 0; i < std::min(want.size(), rec.ons.size()); ++i)
+      CHECK_MSG(near_exact(rec.ons[i].sample, want[i]), "late: note %zu at %llu, want %.0f", i,
+                (unsigned long long)rec.ons[i].sample, want[i]);
+    if (rec.ons.size() == 3) CHECK(rec.ons[1].pitch == 62);
+  }
+}
+
 void test_placement_loops_its_clip() {
   // A half-bar clip placed at bar 2 for two bars: plays four times.
   twill::Project p = make_project(1, 2 * Q, 0);
@@ -284,6 +338,9 @@ twill::Project rich_project() {
   p.tracks[0].macro.output = twill::MacroOutput::Mix;
   p.tracks[0].voices = 4;
   p.tracks[0].pan = -0.4f;
+  p.tracks[0].timing_ms = -37;
+  p.mix.reverb_lofi = true;
+  p.mix.delay_width = 0.25f;
   p.tracks[1].mute = true;
   p.tracks[1].colour = 3;
   p.key = 7;
@@ -1024,7 +1081,8 @@ void test_effects_sleep_and_wake() {
     };
     for (int b = 0; b < 40; ++b) block(true);
     float tail = 0;  // 1 to 1.5 s after the burst
-    for (int b = 0; b < 3000; ++b) {
+    // The clean reverb's tail takes about 8 s to fall below -120 dB, then sleeps a second later.
+    for (int b = 0; b < 12000; ++b) {
       const float p = block(false);
       if (b >= 750 && b < 1125) tail = std::max(tail, p);
     }
@@ -1038,6 +1096,32 @@ void test_effects_sleep_and_wake() {
 }
 
 // The drive's tanh, approximated: within 0.0001 everywhere, and exactly +-1 far out.
+// The reverb, clean and Lo-fi: the same at first; the Lo-fi tail stops at about 3.3 s (default size),
+// the clean one fades on. Switching starts the other one empty.
+void test_reverb_types() {
+  float early[2] = {}, late[2] = {};
+  for (int lofi = 0; lofi < 2; ++lofi) {
+    twill::Effects fx;
+    twill::MixSettings m;
+    m.reverb_lofi = lofi == 1;
+    const int n = 256;
+    std::vector<float> in(2 * n), none(2 * n, 0.0f), out(2 * n);
+    for (int b = 0; b < 48000 * 5 / n; ++b) {
+      for (int i = 0; i < n; ++i) in[size_t(2 * i)] = in[size_t(2 * i + 1)] = b * n + i < 4800 ? 0.5f * std::sin(0.0576f * float(b * n + i)) : 0;
+      std::fill(out.begin(), out.end(), 0.0f);
+      fx.process(m, 120, none.data(), none.data(), in.data(), out.data(), n);
+      const double t = double(b * n) / 48000;
+      for (float x : out) {
+        if (t >= 0.25 && t < 0.75) early[lofi] = std::max(early[lofi], std::fabs(x));
+        if (t >= 4.0) late[lofi] = std::max(late[lofi], std::fabs(x));
+      }
+    }
+  }
+  CHECK_MSG(std::fabs(early[0] - early[1]) < 0.1f * early[0], "early peaks %g, %g", early[0], early[1]);
+  CHECK_MSG(late[1] == 0, "Lo-fi still playing at 4 s: %g", late[1]);
+  CHECK_MSG(late[0] > 1e-5f, "clean tail gone at 4 s: %g", late[0]);
+}
+
 void test_fast_tanh() {
   float worst = 0;
   for (int i = -20000; i <= 20000; ++i) {
@@ -1444,7 +1528,7 @@ void test_send_effects() {
   CHECK(energy(dry, 1000, 48000) == 0);  // nothing after the click without sends
 
   f.p.tracks[0].send_delay = 1;
-  f.p.mix.delay_time = 4 / 6.0f;  // 1/4
+  f.p.mix.delay_time = 5 / 8.0f;  // 1/4
   f.p.mix.delay_feedback = 0;
   const std::vector<float> echo = f.render(1.0f);
   CHECK_MSG(energy(echo, 24000, 24500) > 1, "echo energy %.4f", energy(echo, 24000, 24500));
@@ -1456,6 +1540,121 @@ void test_send_effects() {
   CHECK_MSG(energy(wet, 4800, 24000) > 1e-4, "reverb tail energy %.6f", energy(wet, 4800, 24000));
 }
 
+// The delay: the first echo centred, then left, right, left..., as far apart as the width says, each
+// at the same power whatever the width. 120 BPM at 1/4: an echo every 24000 samples.
+void test_delay_width() {
+  auto echoes = [](float width) {
+    twill::Effects fx;
+    twill::MixSettings m;
+    m.delay_time = 5 / 8.0f;
+    m.delay_feedback = 0.5f;
+    m.delay_width = width;
+    const int n = 256, frames = 24000 * 4 + 1000;
+    std::vector<float> in(2 * n), none(2 * n, 0.0f), out(2 * n), all;
+    for (int b = 0; b * n < frames; ++b) {
+      for (int i = 0; i < n; ++i) in[size_t(2 * i)] = in[size_t(2 * i + 1)] = b * n + i < 48 ? 0.5f : 0;
+      std::fill(out.begin(), out.end(), 0.0f);
+      fx.process(m, 120, none.data(), in.data(), none.data(), out.data(), n);
+      all.insert(all.end(), out.begin(), out.end());
+    }
+    std::vector<std::pair<double, double>> e;  // each echo's energy, left and right
+    for (int k = 1; k <= 4; ++k) {
+      double l = 0, r = 0;
+      for (int i = k * 24000 - 50; i < k * 24000 + 600; ++i) {
+        l += double(all[size_t(2 * i)]) * all[size_t(2 * i)];
+        r += double(all[size_t(2 * i + 1)]) * all[size_t(2 * i + 1)];
+      }
+      e.push_back({l, r});
+    }
+    return e;
+  };
+  const auto hard = echoes(1), half = echoes(0.5f), mono = echoes(0);
+  for (const auto* e : {&hard, &half, &mono})
+    CHECK_MSG(std::fabs((*e)[0].first - (*e)[0].second) < 1e-6 * (*e)[0].first, "first echo %g, %g", (*e)[0].first, (*e)[0].second);
+  CHECK(hard[1].second < 1e-9 * hard[1].first && hard[2].first < 1e-9 * hard[2].second);  // left, then right
+  CHECK(half[1].first > 2 * half[1].second && half[2].second > 2 * half[2].first && half[1].second > 0);
+  for (int k = 1; k < 4; ++k) {
+    CHECK_MSG(std::fabs(mono[size_t(k)].first - mono[size_t(k)].second) < 1e-6 * mono[size_t(k)].first, "mono echo %d", k);
+    const double ph = hard[size_t(k)].first + hard[size_t(k)].second, pm = mono[size_t(k)].first + mono[size_t(k)].second;
+    CHECK_MSG(std::fabs(ph - pm) < 1e-3 * ph, "echo %d power %g at width 1, %g at 0", k, ph, pm);
+  }
+}
+
+// The delay's times run from 1/32 to a bar (3 beats in 3/4); songs saved with the seven older
+// times (1/16 to 1/2) keep theirs, lanes included.
+void test_delay_divisions() {
+  CHECK(std::string(twill::delay_division_name(0)) == "1/32" && std::string(twill::delay_division_name(8)) == "1 bar");
+  auto first_echo = [](float time, float bar_beats) {
+    twill::Effects fx;
+    twill::MixSettings m;
+    m.delay_time = time;
+    m.delay_feedback = 0;
+    const int n = 256;
+    std::vector<float> in(2 * n), none(2 * n, 0.0f), out(2 * n);
+    for (int b = 0; b * n < 48000 * 3; ++b) {
+      for (int i = 0; i < n; ++i) in[size_t(2 * i)] = in[size_t(2 * i + 1)] = b * n + i < 48 ? 0.5f : 0;
+      std::fill(out.begin(), out.end(), 0.0f);
+      fx.process(m, 120, none.data(), in.data(), none.data(), out.data(), n, bar_beats);
+      for (int i = 0; i < n; ++i)
+        if (b * n + i > 48 && std::fabs(out[size_t(2 * i)]) > 0.01f) return b * n + i;
+    }
+    return -1;
+  };
+  CHECK_MSG(std::abs(first_echo(0, 4) - 3000) < 5, "1/32 at %d", first_echo(0, 4));          // an eighth of a beat
+  CHECK_MSG(std::abs(first_echo(1, 3) - 72000) < 5, "a bar of 3/4 at %d", first_echo(1, 3));  // three beats
+  // An older song: 1/4 was 4/6 of the range then; a lane at 1/2 was 1.
+  twill::Project p = make_project();
+  p.mix.delay_time = 4 / 6.0f;
+  twill::Lane lane;
+  lane.param = twill::kParamDelayTime;
+  lane.set_point(0, 1);
+  p.clips[0].lanes = {lane};
+  std::vector<uint8_t> bytes = twill::save_project(p);
+  bool patched = false;
+  for (size_t i = 0; i + 10 < bytes.size() && !patched; ++i)
+    if (std::memcmp(&bytes[i], "PROJ", 4) == 0) bytes[i + 8] = 8, bytes[i + 9] = 0, patched = true;  // version 8
+  twill::Project got;
+  std::string err;
+  CHECK(patched && twill::load_project(bytes.data(), bytes.size(), got, err));
+  CHECK_MSG(std::string(twill::delay_division_name(twill::delay_division(got.mix.delay_time))) == "1/4", "%g", got.mix.delay_time);
+  CHECK(!got.clips.empty() && !got.clips[0].lanes.empty() &&
+        std::string(twill::delay_division_name(twill::delay_division(got.clips[0].lanes[0].points[0].value))) == "1/2");
+}
+
+// A kit drum's own sends: pad 1 to the delay echoes with the track's sends at zero, pad 2 stays dry,
+// and the setting is kept in the file.
+void test_kit_slot_sends() {
+  auto click = std::make_shared<twill::SampleData>();
+  click->set_from_float(std::vector<float>(960, 0.5f), 2);
+  SamplerFixture f(click);
+  twill::Track& t = f.p.tracks[0];
+  t.sampler.mode = twill::SamplerMode::Kit;
+  t.sampler.kit[0].sample = t.sampler.kit[1].sample = "test.wav";
+  t.tone.attack = 0;
+  f.p.mix.delay_time = 5 / 8.0f;  // 1/4: 24000 samples at 120 BPM
+  f.p.mix.delay_feedback = 0;
+  auto energy = [](const std::vector<float>& o, int from, int to) {
+    double e = 0;
+    for (int i = from; i < to; ++i) e += double(o[size_t(2 * i)]) * o[size_t(2 * i)] + double(o[size_t(2 * i + 1)]) * o[size_t(2 * i + 1)];
+    return e;
+  };
+  t.sampler.kit[0].send_delay = 1;
+  f.p.clips[0].notes = {note_at(0, twill::kKitFirstNote, Q / 8)};
+  std::vector<float> out = f.render(1.0f);
+  CHECK_MSG(energy(out, 24000, 24500) > 1, "pad 1's echo %.4f", energy(out, 24000, 24500));
+  f.p.clips[0].notes = {note_at(0, twill::kKitFirstNote + 1, Q / 8)};
+  out = f.render(1.0f);
+  CHECK_MSG(energy(out, 1000, 48000) == 0, "pad 2, dry: %.6f after the hit", energy(out, 1000, 48000));
+  // Kept in the file, and an old file's pads have none.
+  t.sampler.kit[3].send_reverb = 0.25f;
+  twill::Project q;
+  std::string err;
+  const std::vector<uint8_t> bytes = twill::save_project(f.p);
+  CHECK(twill::load_project(bytes.data(), bytes.size(), q, err));
+  CHECK(q.tracks[0].sampler.kit[0].send_delay == 1 && q.tracks[0].sampler.kit[3].send_reverb == 0.25f);
+  CHECK(q.tracks[0].sampler.kit[1].send_delay == 0 && q.tracks[0].sampler.kit[1].send_chorus == 0);
+}
+
 // Lanes for the effects and the master, on any track: here a second track's clip (with no notes)
 // moves the delay from 1/4 to 1/2, and the master level fades out.
 void test_effect_automation() {
@@ -1463,7 +1662,7 @@ void test_effect_automation() {
   click->set_from_float(std::vector<float>(960, 0.5f), 2);
   SamplerFixture f(click);
   f.p.tracks[0].send_delay = 1;
-  f.p.mix.delay_time = 4 / 6.0f;  // 1/4: 24000 samples at 120 BPM
+  f.p.mix.delay_time = 5 / 8.0f;  // 1/4: 24000 samples at 120 BPM
   f.p.mix.delay_feedback = 0;
   f.p.clips[0].notes = {note_at(0, 60, Q / 8), note_at(4 * Q, 60, Q / 8)};
   twill::Track other;
@@ -1472,7 +1671,7 @@ void test_effect_automation() {
   f.p.tracks[1].arrangement.push_back(twill::Placement{0, c.id, 0, 16 * Q});
   twill::Lane delay;
   delay.param = twill::kParamDelayTime;
-  delay.set_point(0, 1);  // 1/2
+  delay.set_point(0, 7 / 8.0f);  // 1/2
   twill::Lane fade;
   fade.param = twill::kParamMasterLevel;
   fade.set_point(0, 1);
@@ -2342,11 +2541,10 @@ void test_ui_pick_multisample() {
   ui.platform.write_file("samples/Piano/s/c4.wav", sine_wav(48000, 1));
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
   ui.tap(twill::kLeft, twill::kSelect);  // -> sound view
-  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // engine -> sampler
-  ui.tap(twill::kDown, 0, 3);                         // past Load and Save: mode
-  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // single -> slices -> kit -> multi
+  for (int i = 0; i < 6; ++i) ui.tap(twill::kRight);  // engine -> Sampler, Slicer, Drum kit, Multisampler
   CHECK(ui.app.project().tracks[0].sampler.mode == twill::SamplerMode::Multi);
-  ui.tap(twill::kDown);  // Preset
+  CHECK(std::string(twill::App::sound_name(ui.app.project().tracks[0])) == "Multisampler");
+  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Library preset
   ui.tap(twill::kA);     // the browser, in samples/: [Up a folder], Factory/ (selected), Piano/
   ui.tap(twill::kDown);
   ui.tap(twill::kA);     // into Piano/: [Up a folder], s/ (selected), Piano.dspreset; no WAVs listed
@@ -2601,10 +2799,8 @@ void test_ui_browser_bundles() {
   ui.platform.write_file("samples/Libs/Museum.dsbundle/Images/bg.png", {1, 2, 3});
   ui.tap(twill::kLeft, twill::kSelect);
   ui.tap(twill::kLeft, twill::kSelect);  // sound view
-  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // sampler
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Mode
-  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // Multi
-  ui.tap(twill::kDown);  // Preset
+  for (int i = 0; i < 6; ++i) ui.tap(twill::kRight);  // Multisampler
+  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Library preset
   ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected), Libs/
   ui.tap(twill::kDown);
   ui.tap(twill::kA);     // Libs/: [Up a folder], Museum (selected; a folder of presets), Piano (its preset)
@@ -2635,9 +2831,8 @@ void test_ui_browser_jumps() {
   }
   ui.tap(twill::kLeft, twill::kSelect);
   ui.tap(twill::kLeft, twill::kSelect);  // sound view
-  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // sampler
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Mode
-  ui.tap(twill::kDown);  // Sample
+  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // Sampler
+  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Sample
   ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected), Many/
   ui.tap(twill::kDown);
   ui.tap(twill::kA);     // Many/: [Up a folder], f00 (selected) ... f24
@@ -2669,11 +2864,12 @@ void test_ui_sound_view_kit() {
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
   ui.tap(twill::kLeft, twill::kSelect);  // -> sound view
   CHECK(ui.app.view() == twill::App::View::Instrument);
-  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // engine: bass drum -> snare -> hi-hat -> sampler
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: mode
-  ui.tap(twill::kRight);
-  ui.tap(twill::kRight);  // mode: single -> slices -> kit
-  ui.tap(twill::kUp, 0, 2);  // Load a kit
+  // Engine: bass drum -> snare -> hi-hat -> Sampler -> Slicer -> Drum kit, which, with no drums yet,
+  // starts as the factory kit.
+  for (int i = 0; i < 5; ++i) ui.tap(twill::kRight);
+  CHECK(std::string(twill::App::sound_name(ui.app.project().tracks[0])) == "Drum kit");
+  CHECK(ui.app.project().tracks[0].sampler.kit[0].sample == "samples/Factory/36 Kick.wav");
+  ui.tap(twill::kDown);  // Load a kit
   ui.tap(twill::kA);      // the list: the factory kit first
   CHECK(ui.app.inspector_open() && ui.app.inspector_fields().size() == 1);
   ui.tap(twill::kA);      // load it
@@ -2686,12 +2882,17 @@ void test_ui_sound_view_kit() {
   CHECK(t.sampler.kit[38 - twill::kKitFirstNote].sample == "samples/Factory/38 Snare.wav");
   CHECK(t.sampler.kit[42 - twill::kKitFirstNote].choke == 1 && t.sampler.kit[46 - twill::kKitFirstNote].choke == 1);
   CHECK(t.sampler.kit[46 - twill::kKitFirstNote].decay < 1 && t.sampler.kit[51 - twill::kKitFirstNote].decay == 1);
-  // Loading is one edit: undo brings back the empty kit; the list stays open to try another.
+  // Loading is one edit: undo brings back the kit before it (the factory kit Drum kit started with),
+  // and once more the Slicer with no pads; the list stays open to try another.
   CHECK(ui.app.inspector_open());
   ui.tap(twill::kB);  // close the list
   ui.tap(twill::kB, twill::kSelect);
+  CHECK(ui.app.project().tracks[0].sampler.mode == twill::SamplerMode::Kit);
+  CHECK(ui.app.project().tracks[0].sampler.kit[0].sample == "samples/Factory/36 Kick.wav");
+  ui.tap(twill::kB, twill::kSelect);
+  CHECK(ui.app.project().tracks[0].sampler.mode == twill::SamplerMode::Slice);
   CHECK(ui.app.project().tracks[0].sampler.kit[0].sample.empty());
-  for (int i = 0; i < 6; ++i) ui.tap(twill::kB, twill::kSelect);  // undo the engine and mode changes
+  for (int i = 0; i < 4; ++i) ui.tap(twill::kB, twill::kSelect);  // undo the other engine changes
   CHECK(ui.app.project().tracks[0].instrument == twill::InstrumentType::Macro);
 }
 
@@ -2705,6 +2906,7 @@ void test_sound_preset_file() {
   src.level = 0.33f;
   src.pan = 0.5f;
   src.send_delay = 0.7f;
+  src.timing_ms = -42;  // part of the sound
   const std::vector<uint8_t> bytes = twill::save_sound(src, "Crunchy Kit");
   twill::Track got;
   std::string err;
@@ -2719,6 +2921,7 @@ void test_sound_preset_file() {
   twill::copy_sound(got, dest);
   CHECK(dest.level == p.tracks[0].level && dest.pan == p.tracks[0].pan && dest.name == p.tracks[0].name);
   CHECK(dest.sampler == src.sampler && dest.tone == src.tone && dest.voices == 0 && dest.mods[2] == src.mods[2]);
+  CHECK(dest.timing_ms == -42);
   // Not a sound: refused with a reason.
   std::vector<uint8_t> junk = {1, 2, 3};
   CHECK(!twill::load_sound(junk.data(), junk.size(), got, err) && !err.empty());
@@ -5117,6 +5320,8 @@ int main(int argc, char** argv) {
       {"ui_chiptune_preview_ends", test_ui_chiptune_preview_ends},
       {"timing_at_odd_tempo", test_timing_at_odd_tempo},
       {"loop_region", test_loop_region},
+      {"track_timing", test_track_timing},
+      {"track_timing_in_loop", test_track_timing_in_loop},
       {"placement_loops_its_clip", test_placement_loops_its_clip},
       {"placement_offset", test_placement_offset},
       {"probability", test_probability},
@@ -5155,6 +5360,10 @@ int main(int argc, char** argv) {
       {"lfo_phase_modes", test_lfo_phase_modes},
       {"automation_lane", test_automation_lane},
       {"send_effects", test_send_effects},
+      {"kit_slot_sends", test_kit_slot_sends},
+      {"reverb_types", test_reverb_types},
+      {"delay_width", test_delay_width},
+      {"delay_divisions", test_delay_divisions},
       {"effect_automation", test_effect_automation},
       {"midi_parser", test_midi_parser},
       {"midi_out_track", test_midi_out_track},

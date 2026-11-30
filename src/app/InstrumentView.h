@@ -79,6 +79,7 @@ class InstrumentView {
     std::function<void()> reset;                // B; null if nothing to reset
     ParamId param = kParamNone;                 // the setting it changes, if it's one
     bool dim = false;                           // shown, but not to be changed now
+    bool rule_after = false;                    // a rule under it, ending a group of rows
   };
   std::vector<Row> rows();
   std::vector<Row> current_rows() { return recorder_open_ ? recorder_rows() : rows(); }

@@ -154,6 +154,7 @@ class Engine {
     bool xfade_linear = false;
     bool done = false;
     float pan = 0;             // kit slot pan
+    float send_add[3] = {};    // kit slot sends (chorus, delay, reverb), added to the track's
     int choke = 0;
     bool live = false;         // held by a live note: released by live_note(.., 0), not a timer
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
@@ -164,8 +165,10 @@ class Engine {
   };
 
   void apply_command(const Command& c);
-  // Starts the notes whose start falls in [t0, t1) ticks, at the current sub-block.
+  // Starts the notes whose start falls in [t0, t1) ticks, at the current sub-block. A track with a
+  // timing (SnapTrack::timing_ms) looks that much later or earlier in the song, wrapping at the loop.
   void schedule(double t0, double t1);
+  void schedule_track(int track, double t0, double t1, double tps);
   void start_note(int track, const Note& n, double tps);
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1);
   bool start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone);
@@ -240,6 +243,13 @@ class Engine {
   double tick_ = 0;            // transport position, in ticks
   double anchor_tick_ = 0;     // tick_ = anchor_tick_ + (clock_ - anchor_clock_) * ticks per sample
   uint64_t anchor_clock_ = 0;
+  // For tracks played early or late: where playback last started (Play or Locate), whether the first
+  // grid block from there is still to come (an early track's notes just after the start play at once),
+  // and whether the loop has wrapped since (a late track's notes from the loop's end play after the wrap;
+  // before it, nothing from before the start plays).
+  double started_at_ = 0;
+  bool first_block_ = false;
+  bool looped_ = false;
   uint64_t clock_ = 0;         // samples rendered since start
   uint32_t rng_ = 0x2545F491;  // for note probability; fixed seed so renders repeat exactly
   std::unique_ptr<Effects> effects_;

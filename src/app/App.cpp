@@ -1313,13 +1313,21 @@ void App::set_dark_mode(bool on) {
 
 // --- Sounds ---------------------------------------------------------------------------------
 
+// The Engine row's list: the synth engines, then the sampler's four modes as engines of their own
+// (one set of sampler settings underneath, so stepping between them keeps the sample and the pads),
+// then MIDI out and, where the platform hosts any, Plugin.
+namespace {
+constexpr int kFirstSampler = PlaitsVoice::kNumEngines;
+constexpr int kMidiOutSound = kFirstSampler + 4;
+}  // namespace
+
 int App::sound_index(const Track& t) {
   switch (t.instrument) {
     case InstrumentType::Macro: return t.macro.engine;
-    case InstrumentType::Sampler: return PlaitsVoice::kNumEngines;
-    case InstrumentType::MidiOut: return PlaitsVoice::kNumEngines + 1;
+    case InstrumentType::Sampler: return kFirstSampler + std::min(3, int(t.sampler.mode));
+    case InstrumentType::MidiOut: return kMidiOutSound;
 #if TWILL_PLUGINS
-    case InstrumentType::Plugin: return PlaitsVoice::kNumEngines + 2;
+    case InstrumentType::Plugin: return kMidiOutSound + 1;
 #endif
   }
   return 0;
@@ -1328,7 +1336,14 @@ int App::sound_index(const Track& t) {
 const char* App::sound_name(const Track& t) {
   switch (t.instrument) {
     case InstrumentType::Macro: return PlaitsVoice::engine_name(t.macro.engine);
-    case InstrumentType::Sampler: return "Sampler";
+    case InstrumentType::Sampler:
+      switch (t.sampler.mode) {
+        case SamplerMode::Single: return "Sampler";
+        case SamplerMode::Slice: return "Slicer";
+        case SamplerMode::Kit: return "Drum kit";
+        case SamplerMode::Multi: return "Multisampler";
+      }
+      return "Sampler";
     case InstrumentType::MidiOut: return "MIDI out";
 #if TWILL_PLUGINS
     case InstrumentType::Plugin: return "Plugin";
@@ -1340,24 +1355,31 @@ const char* App::sound_name(const Track& t) {
 void App::step_sound(int track, int step) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
   Track t = project_.tracks[size_t(track)];
-#if TWILL_PLUGINS
   int i = (sound_index(t) + step + kNumSounds) % kNumSounds;
+#if TWILL_PLUGINS
   // Plugin only where the platform hosts any: passed over otherwise.
-  if (i == PlaitsVoice::kNumEngines + 2 && !p_.plugins()) i = (i + (step < 0 ? -1 : 1) + kNumSounds) % kNumSounds;
-#else
-  const int i = (sound_index(t) + step + kNumSounds) % kNumSounds;
+  if (i == kMidiOutSound + 1 && !p_.plugins()) i = (i + (step < 0 ? -1 : 1) + kNumSounds) % kNumSounds;
 #endif
-  if (i < PlaitsVoice::kNumEngines) {
+  if (i < kFirstSampler) {
     t.instrument = InstrumentType::Macro;
     t.macro.engine = i;
+  } else if (i < kMidiOutSound) {
+    t.instrument = InstrumentType::Sampler;
+    t.sampler.mode = SamplerMode(i - kFirstSampler);
+    // A drum kit with no drums yet starts as the factory kit: sixteen silent pads say nothing.
+    if (t.sampler.mode == SamplerMode::Kit &&
+        std::all_of(std::begin(t.sampler.kit), std::end(t.sampler.kit), [](const KitSlot& k) { return k.sample.empty(); }))
+      load_factory_kit(t.sampler);
   } else {
-    t.instrument = i == PlaitsVoice::kNumEngines ? InstrumentType::Sampler : InstrumentType::MidiOut;
+    t.instrument = InstrumentType::MidiOut;
 #if TWILL_PLUGINS
-    if (i == PlaitsVoice::kNumEngines + 2) t.instrument = InstrumentType::Plugin;
+    if (i == kMidiOutSound + 1) t.instrument = InstrumentType::Plugin;
 #endif
   }
   history_.change_track(track, t);
-  if (t.instrument != InstrumentType::MidiOut) audition(track, 60);
+  if (t.instrument == InstrumentType::MidiOut) return;
+  // A kit's first drum (the kick), else middle C.
+  audition(track, t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? kKitFirstNote : 60);
 }
 
 // --- Inspector ------------------------------------------------------------------------------

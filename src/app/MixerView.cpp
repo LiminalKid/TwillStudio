@@ -68,7 +68,7 @@ void MixerView::open_effects() {
     fields.push_back({info.name, [&app, id] { return format_param(id, app.project().mix.get(id)); },
                       [&app, id, &info](int step, bool coarse) {
                         const float span = info.max - info.min;
-                        const float delta = id == kParamDelayTime ? 1.0f / 6
+                        const float delta = id == kParamDelayTime ? 1.0f / (kDelayDivisions - 1)
                                             : info.integer             ? 1.0f
                                                                        : span * (coarse ? 0.1f : 0.02f);
                         app.history().set_project_param(id, app.project().mix.get(id) + step * delta);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TwillStudio VERSION 0.8.1 LANGUAGES CXX)
+project(TwillStudio VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -204,6 +204,13 @@ if(NOT EMSCRIPTEN)
   # Macro-oscillator lab: renders every engine to WAV and benchmarks them (milestone M1).
   add_executable(twill_macro_lab src/tools/macro_lab.cpp)
   target_link_libraries(twill_macro_lab PRIVATE twill_core)
+
+  # The cheat sheet's screenshots (tools/make-cheatsheet.sh), where zlib is there to write PNGs.
+  find_package(ZLIB QUIET)
+  if(ZLIB_FOUND)
+    add_executable(twill_screens src/tools/screens.cpp)
+    target_link_libraries(twill_screens PRIVATE twill_core ZLIB::ZLIB)
+  endif()
 endif()
 
 # Headless tests (design §10). Run on the build machine with ctest, or copy to a device and run
