@@ -1,6 +1,7 @@
 // What the app needs from a platform. Each port (SDL2, headless, later web and mobile) implements
 // this; nothing outside src/platform/ includes OS or SDL headers.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -177,9 +178,19 @@ class Platform {
   virtual int max_voices() const = 0;
   // How many of them may play the macro oscillator at once; 0: all of them.
   virtual int max_synth_voices() const { return 0; }
+  // Helper threads rendering voices beside the audio thread (Engine::start_workers), and how each
+  // sets its own priority: real-time just below the audio thread while that is real-time, as any
+  // thread when it isn't (a helper waiting for work must never keep the audio thread off its core).
+  // audio_real_time() says which the audio thread is now. None by default.
+  virtual int audio_helper_threads() const { return 0; }
+  using HelperPriority = void (*)(bool real_time);
+  virtual HelperPriority audio_helper_priority() const { return nullptr; }
+  const std::atomic<bool>* audio_real_time() const { return &audio_real_time_; }
 
   virtual uint64_t micros() const = 0;
   virtual void log(const char* fmt, ...) = 0;
+ protected:
+  std::atomic<bool> audio_real_time_{false};  // the audio thread's scheduling, for audio_real_time()
 };
 
 }  // namespace twill

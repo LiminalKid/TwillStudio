@@ -7,8 +7,11 @@
 #pragma once
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "audio/SpscQueue.h"
@@ -46,6 +49,14 @@ class Engine {
   // max_synth_voices: how many of them may play the macro oscillator at once (it costs far more
   // than playing a sample); 0: as many as there are voices.
   explicit Engine(int max_voices, int max_synth_voices = 0);
+  // Helper threads that render voices alongside the audio thread, a grid block at a time (none by
+  // default). Each sets its own priority with set_priority(real_time): real-time while `follow`
+  // says the audio thread is (always, without `follow`), not when it isn't, so a helper can never
+  // hold the audio thread off. They sleep between callbacks; while one runs they wait for work. The
+  // sound is the same, sample for sample, with any number of them. Not in the web build.
+  void start_workers(int count, void (*set_priority)(bool real_time) = nullptr,
+                     const std::atomic<bool>* follow = nullptr);
+  int workers() const { return int(workers_.size()); }
   ~Engine();
 
   // UI thread.
@@ -178,6 +189,39 @@ class Engine {
   void render_sampler(Voice& v, float* l, float* r, int n);
   void render_sampler_run(Voice& v, float* l, float* r, int n);  // no edges in reach
   void update_modulators(Voice& v, const SnapTrack& t);
+  // A voice's grid block, ready to be added up: its samples after the track's level and pan, its
+  // sends and its meter's track. See render_voice.
+  struct VoiceOut {
+    float l[kSubBlock], r[kSubBlock];
+    float send_c = 0, send_d = 0, send_r = 0;
+    bool sends = false;
+    int tl = 0;
+    float meter = 0;
+  };
+  void render_voice(Voice& v, int n, bool grid_start, bool grid_end, float glide_step, VoiceOut& out);
+  // The voices sounding in the grid block being rendered (indices into voices_) and their output.
+  std::vector<int> jobs_;
+  std::vector<VoiceOut> job_out_;
+  int n_jobs_ = 0;
+  // Sharing the voices out. Per grid block the audio thread sets the block's details (job_n_ ...),
+  // resets job_done_ and publishes job_state_: the block's number, its job count and the next job
+  // to take. A thread takes job k by changing (block, count, k) to (block, count, k + 1); that only
+  // succeeds while the block is still the one it read the details for, as the audio thread changes
+  // nothing until every job is done. So a thread late from the block before can't take a job of
+  // this one by mistake, or lose one.
+  void render_jobs();
+  void claim_jobs();
+  void worker_main(void (*set_priority)(bool), const std::atomic<bool>* follow);
+  std::vector<std::thread> workers_;
+  std::atomic<int> job_n_{0};  // (atomic only because a late thread may read them as they change)
+  std::atomic<bool> job_grid_start_{false}, job_grid_end_{false};
+  std::atomic<float> job_glide_{0};
+  alignas(64) std::atomic<uint64_t> job_state_{0};  // block << 32 | count << 16 | next
+  alignas(64) std::atomic<int> job_done_{0};
+  alignas(64) std::atomic<bool> in_callback_{false};
+  std::atomic<bool> quit_workers_{false};
+  std::mutex wake_mutex_;
+  std::condition_variable wake_;
   // LFOs that don't restart with each note: one phase per track, a grid block at a time.
   void update_track_lfos(bool playing);
   float lfo_hz_now(const Modulator& m) const;  // at the current tempo, when synced

@@ -57,6 +57,10 @@ bool App::start() {
   validate_open_clips();
 
   engine_ = std::make_unique<Engine>(p_.max_voices(), p_.max_synth_voices());
+  if (const int helpers = p_.audio_helper_threads(); helpers > 0) {
+    engine_->start_workers(helpers, p_.audio_helper_priority(), p_.audio_real_time());
+    p_.log("voices render on %d threads", engine_->workers() + 1);
+  }
   engine_->set_output_boost_db(float(boost_db_));
   arrangement_ = std::make_unique<ArrangementView>(*this);
   roll_ = std::make_unique<PianoRollView>(*this);

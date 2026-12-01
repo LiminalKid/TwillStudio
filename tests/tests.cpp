@@ -1540,6 +1540,50 @@ void test_send_effects() {
   CHECK_MSG(energy(wet, 4800, 24000) > 1e-4, "reverb tail energy %.6f", energy(wet, 4800, 24000));
 }
 
+// Helper threads rendering voices change nothing: the demo song with a second Chords and Pad, sends
+// on, renders the same, sample for sample, with none, one and three, at two callback sizes.
+void test_worker_threads_same_output() {
+  twill::NullPlatform pl;
+  twill::App app{pl};
+  app.start();
+  twill::Project song = app.project();
+  for (size_t t = 0; t < song.tracks.size(); ++t) song.tracks[t].send_reverb = song.tracks[t].send_delay = 0.2f;
+  const size_t n = song.tracks.size();
+  for (size_t t = 0; t < n; ++t)
+    if (song.tracks[t].name == "Chords" || song.tracks[t].name == "Pad") song.tracks.push_back(song.tracks[t]);
+  song.loop = true;
+  auto render = [&](int threads, int block) {
+    twill::Engine e(32);
+    e.start_workers(threads);
+    e.submit(twill::build_snapshot(song, 8, 1));
+    e.play();
+    std::vector<float> out(size_t(48000 * 6) * 2);
+    for (size_t pos = 0; pos < out.size() / 2; pos += size_t(block)) {
+      const int k = int(std::min<size_t>(size_t(block), out.size() / 2 - pos));
+      e.render(&out[pos * 2], k);
+    }
+    return out;
+  };
+  const std::vector<float> alone = render(0, 256);
+  double energy = 0;
+  for (float x : alone) energy += double(x) * x;
+  CHECK(energy > 1);
+  for (int threads : {1, 3})
+    for (int block : {256, 700}) {
+      const std::vector<float> got = render(threads, block);
+      size_t diff = 0;
+      for (size_t i = 0; i < got.size(); ++i) diff += got[i] != alone[i];
+      CHECK_MSG(diff == 0, "%d threads, %d-frame blocks: %zu samples differ", threads, block, diff);
+    }
+  const std::vector<float> again = render(0, 256);
+  size_t diff = 0;
+  for (size_t i = 0; i < again.size(); ++i) diff += again[i] != alone[i];
+  size_t first = 0;
+  while (first < again.size() && again[first] == alone[first]) ++first;
+  CHECK_MSG(diff == 0, "no threads, again: %zu samples differ, the first at frame %zu (%g vs %g)", diff, first / 2,
+            first < again.size() ? again[first] : 0.0f, first < again.size() ? alone[first] : 0.0f);
+}
+
 // The delay: the first echo centred, then left, right, left..., as far apart as the width says, each
 // at the same power whatever the width. 120 BPM at 1/4: an echo every 24000 samples.
 void test_delay_width() {
@@ -3589,8 +3633,8 @@ void test_chiptune_arpeggio() {
     return n > 1 ? (n - 1) * 48000.0 / (last - first) : 0.0;
   };
   auto near = [](double f, double want) { return std::fabs(std::log2(f / want)) < 0.03; };  // half a semitone
-  twill::PlaitsVoice::seed_random(1);
   twill::PlaitsVoice v;
+  v.seed_random(1);
   twill::MacroParams p;
   p.engine = 7;
   p.note = 57;          // A3, 220 Hz
@@ -3647,8 +3691,8 @@ void test_chiptune_arpeggio() {
 // internal decay envelope: Decay changes nothing, and the ADSR's level does.
 void test_adsr_drives_modulation_amounts() {
   auto render = [](float decay, float envelope) {
-    twill::PlaitsVoice::seed_random(1);
     twill::PlaitsVoice v;
+    v.seed_random(1);
     twill::MacroParams p;
     p.engine = 8;
     p.note = 48;
@@ -5363,6 +5407,7 @@ int main(int argc, char** argv) {
       {"kit_slot_sends", test_kit_slot_sends},
       {"reverb_types", test_reverb_types},
       {"delay_width", test_delay_width},
+      {"worker_threads_same_output", test_worker_threads_same_output},
       {"delay_divisions", test_delay_divisions},
       {"effect_automation", test_effect_automation},
       {"midi_parser", test_midi_parser},

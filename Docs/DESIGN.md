@@ -145,6 +145,39 @@ easier, not harder). A DAW plugin build is not planned.
 - **Grooves** shift note start times at playback by a per-grid-position amount, so the stored notes stay
   on the grid and the feel can be swapped.
 
+### Rendering on several cores (after 0.9.1)
+
+On handhelds the voices render on helper threads beside the audio thread, one for each core but the
+audio thread's, up to three (`Engine::start_workers`; `TWILL_THREADS` sets how many, 0 none). Not on
+desktops or in the browser.
+
+- **Same sound, sample for sample.** Each 12-sample grid block stays as it was: the audio thread
+  starts notes, updates lanes and, in voice order, the modulators (the random LFOs share one
+  generator). Then the block's voices are shared out; each renders into its own buffer
+  (`render_voice`), and the audio thread adds them up in voice order, so the sums don't depend on who
+  rendered what (tested with 0, 1 and 3 helpers, at two callback sizes). Voices can't render a whole
+  callback ahead: which voice a note takes depends on how the others ended the block before.
+- **Each synth voice keeps its own noise generator.** Plaits draws noise from one global generator
+  (`stmlib::Random`, now `thread_local` in the vendored copy); each `PlaitsVoice` puts its own state in
+  place while it renders. So the noisy engines' samples changed once, in this version (same character).
+- **Sharing out.** One atomic holds the block's number, its job count and the next job; a thread takes
+  a job by advancing it, which only succeeds while the block is current, so a late helper can't take
+  or lose one of the next block's. The audio thread takes jobs too, so a helper slow to wake costs
+  nothing. Helpers wait for work by spinning only while a callback runs, and sleep between callbacks.
+- **Priority.** Helpers are real-time just below the audio thread (69 to its 70; on sndstation one
+  below the unit's setting), and not real-time while it isn't (`Platform::audio_real_time`), checked
+  as they go. Above or equal to it, a helper spinning for work could keep the audio thread off its core:
+  that happened on the original Brick (767 late blocks) and again after a buffer change, whose new audio
+  thread had been left at normal priority since the start (fixed for every build). A long wait for a
+  helper sleeps 20 us so one stuck on the same core can finish.
+- **Measured** (`twill_bench`, `compare:` lines; real-time, paced as a sound device, full speed; average /
+  99th percentile / worst block, % of the block's time), 1 thread -> 4:
+  original Brick (KNULLI, 1.4 GHz): demo 256 frames 41/64/70 -> 18/26/78*, heavy 256 61/89/102 -> 25/33/35,
+  heavy 1024 59/85/88 -> 23/30/31. Brick Pro (KNULLI, 1.6 GHz): demo 256 34/54/61 -> 15/31/82*, heavy 256
+  53/79/95 -> 21/29/30, heavy 1024 52/73/76 -> 20/27/27. (* one stray block a run, under the limit.)
+  In the app: the Brick and the Brick Pro play at the Low buffer (512 frames) with 0 late blocks (highest
+  28% and 52%, the latter across a sleep); the RG28XX at sndstation's 256 frames: highest 25%, 0 late.
+
 ### Threads and edits
 
 The model is variable-sized (clips hold any number of notes), so the engine can't simply share
