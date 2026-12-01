@@ -674,7 +674,7 @@ void App::open_controls() {
     // Where Menu is for quitting and sleeping (sndstation), the settings are on Select + X alone.
     if (p_.menu_quits() && label == "Sel + X, or Menu") label = "Sel + X";
     if (p_.menu_quits() && label == "Menu + Start") label = "Menu", value = "quit, sleep";
-    else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel + Start";
+    else if (p_.select_start_quits() && label == "Menu + Start") label = "Sel or Menu + Start";  // both quit
     InspectorField field{label, [value] { return value; }, nullptr};
     field.heading = value.empty();
     field.buttons = !field.heading;
