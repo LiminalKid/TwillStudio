@@ -16,12 +16,17 @@
 #include <thread>
 #include <vector>
 
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "app/App.h"
 #include "app/Paper.h"
 #include "app/ArrangementView.h"
 #include "app/InstrumentView.h"
 #include "app/Recorder.h"
 #include "platform/sdl2/AlsaCapture.h"
+#include "platform/sdl2/PowerSupply.h"
 #include "engine/Resampler.h"
 #include "engine/Sample.h"
 #include "app/MixerView.h"
@@ -3486,6 +3491,120 @@ void test_ui_output_boost() {
   ui.tap(twill::kB);
 }
 
+// The battery from the kernel's power supplies: the supply of type Battery that reports a charge,
+// not the USB or mains ones beside it (a handheld's axp2202-usb has a type and nothing else).
+void test_power_supply() {
+  auto write = [](const std::string& path, const std::string& text) {
+    FILE* f = std::fopen(path.c_str(), "w");
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::fputs(text.c_str(), f);
+    std::fclose(f);
+  };
+  const char* tmp = std::getenv("TMPDIR");
+  std::string root = std::string(tmp && *tmp ? tmp : "/tmp") + "/twill-power-XXXXXX";
+  CHECK(mkdtemp(&root[0]) != nullptr);
+  auto supply = [&](const std::string& name, const std::string& type, const std::string& capacity,
+                    const std::string& status) {
+    const std::string dir = root + "/" + name;
+    mkdir(dir.c_str(), 0755);
+    write(dir + "/type", type + "\n");
+    // An empty value means the file isn't there (not left over from the last call).
+    if (!capacity.empty()) write(dir + "/capacity", capacity + "\n");
+    else std::remove((dir + "/capacity").c_str());
+    if (!status.empty()) write(dir + "/status", status + "\n");
+    else std::remove((dir + "/status").c_str());
+  };
+  CHECK(!twill::read_power_supply(root).present);  // nothing there
+  supply("axp2202-usb", "USB", "", "");
+  CHECK(!twill::read_power_supply(root).present);  // no battery, just a supply
+  supply("axp2202-battery", "Battery", "56", "Discharging");
+  twill::PowerInfo p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 56 && !p.charging);
+  supply("axp2202-battery", "Battery", "81", "Charging");
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 81 && p.charging);
+  supply("axp2202-battery", "Battery", "100", "Full");
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 100 && !p.charging);
+  supply("axp2202-battery", "Battery", "12", "Not charging");  // on the charger, but not taking any
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 12 && p.charging);
+  supply("axp2202-battery", "Battery", "12", "Unknown");
+  p = twill::read_power_supply(root);
+  CHECK(p.present && !p.charging);
+  supply("axp2202-battery", "Battery", "", "Discharging");  // a battery that won't say how full
+  CHECK(!twill::read_power_supply(root).present);
+  supply("axp2202-battery", "Battery", "250", "Discharging");  // nonsense
+  CHECK(!twill::read_power_supply(root).present);
+  supply("axp2202-battery", "Battery", "oops", "Discharging");
+  CHECK(!twill::read_power_supply(root).present);
+  supply("axp2202-battery", "Battery", "40", "");  // no status: not charging
+  p = twill::read_power_supply(root);
+  CHECK(p.present && p.percent == 40 && !p.charging);
+  CHECK(!twill::read_power_supply(root + "/missing").present);
+
+  // KNULLI's calibrated percentage (/tmp/battery.percent, from batteryplus) beats the gauge's own
+  // figure (a handheld's said 51% where the home screen said 60%); charging is still the supply's.
+  const std::string cal = root + ".percent";
+  supply("axp2202-battery", "Battery", "51", "Discharging");
+  write(cal, "60\n");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 60 && !p.charging);
+  supply("axp2202-battery", "Battery", "51", "Charging");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 60 && p.charging);
+  p = twill::read_power_supply(root);  // no file asked for: the gauge's
+  CHECK(p.present && p.percent == 51);
+  write(cal, "0\n");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 0);  // empty is a reading, not a missing one
+  for (const char* bad : {"", "\n", "abc\n", "101\n", "-3\n", "60%\n", "6 0\n"}) {  // not a percentage: the gauge's
+    write(cal, bad);
+    p = twill::read_power_supply(root, cal);
+    CHECK_MSG(p.present && p.percent == 51, "'%s' gave %d", bad, p.percent);
+  }
+  std::remove(cal.c_str());  // the daemon isn't running: the gauge's
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 51);
+  // A gauge that won't say, but the calibrated figure does.
+  supply("axp2202-battery", "Battery", "", "Discharging");
+  write(cal, "60\n");
+  p = twill::read_power_supply(root, cal);
+  CHECK(p.present && p.percent == 60);
+  // It can't make a battery of a supply that isn't one, or of no supply at all.
+  supply("axp2202-battery", "Mains", "", "");
+  CHECK(!twill::read_power_supply(root, cal).present);
+  CHECK(!twill::read_power_supply(root + "/missing", cal).present);
+  std::remove(cal.c_str());
+
+  // Clean up.
+  for (const char* name : {"axp2202-usb", "axp2202-battery"})
+    for (const char* file : {"type", "capacity", "status"}) std::remove((root + "/" + name + "/" + file).c_str());
+  rmdir((root + "/axp2202-usb").c_str());
+  rmdir((root + "/axp2202-battery").c_str());
+  rmdir(root.c_str());
+}
+
+// TWILL_BATTERY: "56", "56,charging" or "none"; anything else isn't a setting.
+void test_battery_hook() {
+  bool set = false;
+  twill::PowerInfo p = twill::parse_battery_hook("56", set);
+  CHECK(set && p.present && p.percent == 56 && !p.charging);
+  p = twill::parse_battery_hook("80,charging", set);
+  CHECK(set && p.present && p.percent == 80 && p.charging);
+  p = twill::parse_battery_hook("none", set);
+  CHECK(set && !p.present);
+  p = twill::parse_battery_hook("0", set);
+  CHECK(set && p.present && p.percent == 0);
+  for (const char* bad : {"", "abc", "101", "-5", "56,dancing", "56 charging", "56%"}) {
+    twill::parse_battery_hook(bad, set);
+    CHECK_MSG(!set, "'%s'", bad);
+  }
+  twill::parse_battery_hook(nullptr, set);
+  CHECK(!set);
+}
+
 // A settings value too long for its row is cut short with "...", never past the room it has.
 void test_fit_text() {
   const twill::Font& f = twill::Font::get(twill::FontFace::CondensedBold, 16);
@@ -5522,6 +5641,8 @@ int main(int argc, char** argv) {
       {"ui_arrange_repeat_preview", test_ui_arrange_repeat_preview},
       {"ui_arrange_no_repeat", test_ui_arrange_no_repeat},
       {"ui_output_boost", test_ui_output_boost},
+      {"power_supply", test_power_supply},
+      {"battery_hook", test_battery_hook},
       {"fit_text", test_fit_text},
       {"ui_pick_multisample", test_ui_pick_multisample},
       {"sfz_reader", test_sfz_reader},

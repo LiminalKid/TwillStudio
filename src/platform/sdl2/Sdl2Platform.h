@@ -65,6 +65,7 @@ class Sdl2Platform : public Platform {
   std::string data_dir() const override { return data_dir_; }
   MidiPort* midi() override { return midi_.get(); }
   void keep_awake(bool on) override;
+  PowerInfo power_info() override;
   bool prefers_long_audio_buffer() const override;
   bool can_quit() const override;
   bool select_start_quits() const override;

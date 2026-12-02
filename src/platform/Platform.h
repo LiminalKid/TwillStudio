@@ -64,6 +64,18 @@ struct AudioInfo {
   int block_frames = 0;  // frames per callback, as granted by the device
 };
 
+// The battery, as far as the system says. `present` is false where there's none (a desktop, the
+// browser) or the system doesn't report one; the app then shows nothing.
+struct PowerInfo {
+  bool present = false;
+  int percent = -1;  // 0 to 100; -1 if unknown
+  bool charging = false;
+  bool operator==(const PowerInfo& o) const {
+    return present == o.present && percent == o.percent && charging == o.charging;
+  }
+  bool operator!=(const PowerInfo& o) const { return !(*this == o); }
+};
+
 class Platform {
  public:
   virtual ~Platform() = default;
@@ -161,6 +173,10 @@ class Platform {
   // While true, music is playing (or being played on a MIDI keyboard): the device shouldn't dim,
   // mute or go to sleep for want of button presses. Called when it changes.
   virtual void keep_awake(bool) {}
+
+  // The battery's charge, for the top bar's readout. A few small file reads, so cheap; the app asks
+  // every few seconds while the readout is on, and not at all while it's off.
+  virtual PowerInfo power_info() { return {}; }
 
   // True where the shortest audio buffer is known to drop out now and then, so the app should
   // start with the longer one unless the user chose otherwise: handhelds whose sound goes through

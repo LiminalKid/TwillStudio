@@ -1,6 +1,7 @@
 #include "platform/sdl2/Sdl2Platform.h"
 
 #include "platform/sdl2/AlsaCapture.h"
+#include "platform/sdl2/PowerSupply.h"
 #include "platform/sdl2/SystemMidi.h"
 
 #include <cmath>
@@ -1183,6 +1184,28 @@ void Sdl2Platform::keep_awake(bool on) {
     }
     start = end + 1;
   }
+}
+
+// The battery: TWILL_BATTERY if set (to try the readout on a desktop); on Linux, the kernel's power
+// supplies, which handhelds report even where SDL can't tell, with the percentage KNULLI calibrates
+// where it does; otherwise SDL's own answer (a laptop on macOS or Windows).
+PowerInfo Sdl2Platform::power_info() {
+  bool forced = false;
+  const PowerInfo hook = parse_battery_hook(SDL_getenv("TWILL_BATTERY"), forced);
+  if (forced) return hook;
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+  const PowerInfo sys = read_power_supply("/sys/class/power_supply", "/tmp/battery.percent");
+  if (sys.present) return sys;
+#endif
+  int percent = -1;
+  const SDL_PowerState state = SDL_GetPowerInfo(nullptr, &percent);
+  PowerInfo info;
+  if (state != SDL_POWERSTATE_ON_BATTERY && state != SDL_POWERSTATE_CHARGING && state != SDL_POWERSTATE_CHARGED)
+    return info;
+  info.present = percent >= 0 && percent <= 100;
+  info.percent = info.present ? percent : -1;
+  info.charging = state == SDL_POWERSTATE_CHARGING;
+  return info;
 }
 
 // muOS's sleep on the Anbernic H700 handhelds turns off all the cores but one, slows that one to its
