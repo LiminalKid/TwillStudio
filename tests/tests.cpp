@@ -3605,6 +3605,122 @@ void test_battery_hook() {
   CHECK(!set);
 }
 
+// What the top bar says: the percent, "+" ahead of it while charging, nothing without a reading.
+void test_battery_label() {
+  using twill::App;
+  using twill::PowerInfo;
+  CHECK(App::battery_label({true, 73, false}) == "73%");
+  CHECK(App::battery_label({true, 100, false}) == "100%");
+  CHECK(App::battery_label({true, 0, false}) == "0%");
+  CHECK(App::battery_label({true, 80, true}) == "80%");
+  CHECK(App::battery_label({false, 73, false}).empty());  // no battery
+  CHECK(App::battery_label({true, -1, false}).empty());   // not known
+  CHECK(App::battery_label({true, 101, false}).empty());
+  CHECK(App::battery_label(PowerInfo{}).empty());
+}
+
+// The Battery setting: its row only where there's a battery, off to start with, kept for the next
+// start, and the top bar's readout redrawn when the charge changes (asked every few seconds, not every frame).
+void test_ui_battery() {
+  using twill::App;
+  {  // No battery here (a desktop, the browser): no row, and turning it on shows nothing.
+    UiDriver ui;
+    ui.tap(twill::kMenu);
+    for (const twill::InspectorField& f : ui.app.inspector_fields()) CHECK(f.label != "Battery");
+    ui.tap(twill::kB);
+    ui.app.set_battery_shown(true);
+    ui.step(0);
+    CHECK(ui.app.battery_text().empty());
+    // Switched on, the row stays, though nothing can be read: so it can be switched off again.
+    ui.tap(twill::kMenu);
+    CHECK(ui.go_to_row("Battery"));
+    ui.tap(twill::kRight);
+    CHECK(!ui.app.battery_shown());
+    ui.tap(twill::kB);
+  }
+  UiDriver ui;
+  ui.platform.power = {true, 56, false};
+  CHECK(!ui.app.battery_shown());
+  CHECK(ui.app.battery_text().empty());
+  const int asked_while_off = ui.platform.power_asks;
+  ui.platform.advance_ms(120000);
+  ui.step(0);
+  CHECK(ui.platform.power_asks == asked_while_off);  // off: never asked
+  // The row is in the settings, after Output boost.
+  ui.tap(twill::kMenu);
+  std::string labels;
+  for (const twill::InspectorField& f : ui.app.inspector_fields()) labels += f.label + ",";
+  CHECK_MSG(labels.find("Output boost,Battery,") != std::string::npos, "%s", labels.c_str());
+  CHECK(ui.go_to_row("Battery"));
+  const auto value = [&] { return ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value(); };
+  CHECK(value() == "Off");
+  const auto top_bar = [&] {  // the top bar's pixels
+    const int rows = 40;
+    return std::vector<uint32_t>(ui.canvas.pixels(), ui.canvas.pixels() + size_t(rows) * size_t(ui.canvas.stride()));
+  };
+  ui.tap(twill::kB);
+  ui.step(0);
+  const std::vector<uint32_t> off_bar = top_bar();
+  ui.tap(twill::kMenu);
+  CHECK(ui.go_to_row("Battery"));
+  ui.tap(twill::kRight);
+  CHECK(value() == "Percent");
+  CHECK(ui.app.battery_shown());
+  CHECK(ui.app.battery_text() == "56%");
+  ui.tap(twill::kB);
+  ui.step(0);
+  CHECK(top_bar() != off_bar);  // drawn
+  // The charge falls: not noticed until the next poll, then shown.
+  ui.platform.power = {true, 55, false};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 / 2);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "56%");
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 / 2 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "55%");
+  const std::vector<uint32_t> on_battery_bar = top_bar();
+  // Charging, and then low.
+  ui.platform.power = {true, 55, true};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "55%");
+  CHECK(top_bar() != on_battery_bar);  // the bolt
+  ui.platform.power = {true, App::kBatteryLow, false};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "15%");
+  // Nothing redrawn when nothing changed.
+  ui.canvas.take_dirty();
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  // The battery goes (unplugged from a dock that had one): the readout goes with it.
+  ui.platform.power = {};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text().empty());
+  ui.platform.power = {true, 90, false};
+  ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
+  ui.step(0);
+  CHECK(ui.app.battery_text() == "90%");
+
+  // Kept for the next start; and off stays out of settings.txt.
+  {
+    twill::App next(ui.platform);
+    next.start();
+    CHECK(next.battery_shown());
+    next.stop();
+  }
+  ui.app.set_battery_shown(false);
+  CHECK(ui.app.battery_text().empty());
+  std::vector<uint8_t> bytes;
+  CHECK(ui.platform.read_file("settings.txt", bytes));
+  CHECK(std::string(bytes.begin(), bytes.end()).find("battery") == std::string::npos);
+  twill::App again(ui.platform);
+  again.start();
+  CHECK(!again.battery_shown());
+  again.stop();
+}
+
 // A settings value too long for its row is cut short with "...", never past the room it has.
 void test_fit_text() {
   const twill::Font& f = twill::Font::get(twill::FontFace::CondensedBold, 16);
@@ -5643,6 +5759,8 @@ int main(int argc, char** argv) {
       {"ui_output_boost", test_ui_output_boost},
       {"power_supply", test_power_supply},
       {"battery_hook", test_battery_hook},
+      {"battery_label", test_battery_label},
+      {"ui_battery", test_ui_battery},
       {"fit_text", test_fit_text},
       {"ui_pick_multisample", test_ui_pick_multisample},
       {"sfz_reader", test_sfz_reader},

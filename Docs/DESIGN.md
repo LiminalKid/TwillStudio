@@ -929,6 +929,24 @@ four hints at 640x480).
   ceiling but average about -21 dBFS RMS (the demo song), some 10 dB under commercial music; on the
   RG28XX under sndstation that was too quiet even with the hardware at full. It's live playback
   only: renders and stems use an engine of their own and stay as mixed.
+- **Battery** (main menu, Settings: Off or Percent; kept in `settings.txt` as `battery=on`): the
+  charge in the top bar, just left of the transport: "73%" in grey, in ink with a lightning bolt before it while charging,
+  orange at 15% and under. It's off to start with, and the row is there only where the platform
+  reports a battery (`Platform::power_info`), so a desktop or the browser never offers it.
+  Percent only: a time left would need an estimate from a drain that swings with the song, and a
+  wrong one is worse than none. Charging is a drawn bolt (the fonts are ASCII), not "CHG", which crowded the track name on a
+  640 x 480 screen; on a narrower one the readout gives way to the tabs, and the track name to it.
+  It stands closer to its neighbours than the rest of the bar, so at 640 x 480 a short track name
+  ("DRUMS") stays whole in every state but charging at 100%.
+  The charge comes from the kernel's power supplies (`/sys/class/power_supply`: the supply of type
+  `Battery`; the USB supply beside it has a type and no capacity), and from SDL after that, for a
+  laptop; SDL alone says "unknown" on many handhelds. KNULLI shows another figure than the gauge's:
+  its `batteryplus` daemon learns a voltage calibration and writes it to `/tmp/battery.percent`,
+  which the home screen, its battery HUD and its low-battery check read (on an RG35XX Plus the
+  gauge said 51% where the home screen said 60%). Twill takes the percentage from that file when
+  it holds a valid one, and charging from the kernel either way. The app asks every 5 s (the
+  charge moves in minutes, but a charger plugged in should show soon) and redraws the top bar only
+  when the reading changed.
 - **A button that closes a panel is the panel's until it's let go.** B closes a panel on its press;
   its release used to reach the view underneath, and in the arrangement releasing B deletes the
   clip under the cursor.
