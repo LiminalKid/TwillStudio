@@ -60,6 +60,12 @@ bool EditHistory::apply(const Edit& e) {
       if (e.track < 0 || e.track >= int(p_.tracks.size())) return false;
       p_.tracks[e.track].arrangement = e.placements_after;
       return true;
+    case Edit::Kind::SetSwing: {
+      const int v = int(e.after);
+      p_.swing = v % 100;
+      p_.swing_grid = SwingGrid(v / 100);
+      return true;
+    }
     case Edit::Kind::SetKeyScale: {
       int v = int(e.after);
       p_.key = v % 12;
@@ -109,6 +115,7 @@ Edit EditHistory::inverse(const Edit& e) {
     case Edit::Kind::SetTrackParam:
     case Edit::Kind::SetTempo:
     case Edit::Kind::SetKeyScale:
+    case Edit::Kind::SetSwing:
     case Edit::Kind::SetTrackFlags:
     case Edit::Kind::SetProjectParam:
     case Edit::Kind::MoveTrack:
@@ -146,7 +153,7 @@ void EditHistory::record(const Edit& e) {
     return;
   }
   bool mergeable = e.kind == Edit::Kind::SetTrackParam || e.kind == Edit::Kind::SetTempo ||
-                   e.kind == Edit::Kind::SetProjectParam;
+                   e.kind == Edit::Kind::SetProjectParam || e.kind == Edit::Kind::SetSwing;
   if (mergeable && last_mergeable_ && !undo_.empty() && undo_.back().size() == 1) {
     Edit& last = undo_.back()[0];
     if (last.kind == e.kind && last.track == e.track && last.param == e.param) {
@@ -236,6 +243,16 @@ void EditHistory::set_key_scale(int key, ScaleType scale) {
   Edit e = Edit::of(Edit::Kind::SetKeyScale);
   e.before = float(p_.key + 12 * int(p_.scale));
   e.after = float(((key % 12) + 12) % 12 + 12 * int(scale));
+  if (e.before == e.after) return;
+  apply(e);
+  record(e);
+}
+
+void EditHistory::set_swing(int swing, SwingGrid grid) {
+  swing = std::max(kSwingStraight, std::min(kSwingMax, swing));
+  Edit e = Edit::of(Edit::Kind::SetSwing);
+  e.before = float(p_.swing + 100 * int(p_.swing_grid));
+  e.after = float(swing + 100 * int(grid));
   if (e.before == e.after) return;
   apply(e);
   record(e);

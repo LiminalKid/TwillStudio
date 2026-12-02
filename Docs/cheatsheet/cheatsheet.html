@@ -135,11 +135,11 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
       <p class="what">A row per track, clips on a timeline. Each track's name and engine are on its left.</p>
       <dl class="keys">
         <dt><span class="k">A</span></dt><dd>new clip / select</dd>
-        <dt><span class="k">A</span> + <span class="k">◀ ▶</span></dt><dd>clip length</dd>
+        <dt><span class="k">A</span> + <span class="k">◀ ▶</span></dt><dd>clip length (with <span class="k">Y</span> held: repeat it)</dd>
         <dt><span class="k">B</span></dt><dd>delete clip</dd>
         <dt><span class="k">B</span> + <span class="k">◀ ▶</span></dt><dd>move clip</dd>
         <dt><span class="k">Y</span></dt><dd>duplicate clip</dd>
-        <dt><span class="k">X</span></dt><dd>clip panel: open in the roll, length, linked copy</dd>
+        <dt><span class="k">X</span></dt><dd>open the clip in the roll</dd>
         <dt><span class="k">L1</span>/<span class="k">R1</span> + <span class="k">D-pad</span></dt><dd>zoom / page</dd>
       </dl>
     </article>
@@ -154,7 +154,7 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
         <dt><span class="k">B</span> · <span class="k">B</span> + <span class="k">D-pad</span></dt><dd>delete note · move notes</dd>
         <dt>…+ <span class="k">L1</span> / <span class="k">R1</span></dt><dd>fine steps / by the octave</dd>
         <dt><span class="k">Y</span> + <span class="k">D-pad</span> · <span class="k">Y</span> + <span class="k">A</span></dt><dd>select an area · select all</dd>
-        <dt><span class="k">X</span></dt><dd>note panel (velocity, probability, glide, locks) or clip panel (key, scale, lanes)</dd>
+        <dt><span class="k">X</span></dt><dd>note panel (velocity, probability, glide, locks) or clip panel (loop length, fit loop, key, scale, lanes)</dd>
         <dt><span class="k">L1</span>/<span class="k">R1</span> + <span class="k">D-pad</span></dt><dd>grid / page</dd>
         <dt><span class="k">Sel</span> + <span class="k">▲ ▼</span></dt><dd>between the notes and the lane</dd>
       </dl>
@@ -284,6 +284,7 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
             <li><b>Parameter locks:</b> <span class="k">X</span> on a note in the roll sets up to four sound settings for that note alone.</li>
             <li>Undo covers everything, including paste and loading presets.</li>
             <li><b>Timing</b> (Sound screen) plays a track up to 250 ms early or late: early for a sound that's slow to start.</li>
+            <li><b>Swing</b> (main menu, on 16ths or 8ths) plays every second step late; a track can have its own on its Sound screen.</li>
           </ul>
         </div>
       </div>

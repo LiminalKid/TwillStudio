@@ -610,6 +610,18 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   notes just after the loop start play before the wrap, a late track's from the loop's end after
   it; on the first pass a late track plays nothing from before the start. Notes played live and
   automation lanes are not moved. The offset is held to half the loop's length.
+- *As built (after 0.9.2):* **Swing**, the first of §2's grooves. Main menu, under Music: *Swing*
+  (Off, 51% to 75%) and *Swing on* (1/16 or 1/8). The amount is where the off-beat step of each
+  pair falls, as on drum machines: 50% straight, 66% a triplet feel. PROJ version 10. A track's
+  *Swing* on its Sound page (after Timing) is "Song's" (the default) or its own amount, Off
+  included, so hats can swing over a straight bass or the other way round; track chunk version 14.
+  It isn't part of the sound, so sound presets don't keep it. The notes stay where they are: the
+  engine warps song time piecewise-linearly within each pair (swing_tick(); the pairs start at 0,
+  so bar lines never move) and finds the notes whose swung places fall in each block, by looking
+  up the unswung window (unswing_tick()). Each note's end is swung too, so a 16th on the beat
+  lasts longer and one off it shorter. Notes in between grid steps move with the stretch. The
+  loop's ends stay put: a note swung past the loop's end plays at the end, before the wrap.
+  Timing applies after swing. Automation, LFOs and the arpeggiator aren't swung.
 - *As built (0.8.1):* a note cut off for a new one (a track's polyphony, a one-voice sampler track,
   a drum hit again, the engine's voice pool) fades out over 5 ms on its own voice while the new note
   starts at once on another; the engine keeps 2 voices beyond its pool for these fades. A one-voice
@@ -900,6 +912,18 @@ four hints at 640x480).
   it plays once. The notes stay where they are (a longer loop has empty bars at its end; a shorter
   one hides later notes, which come back if it's lengthened). Every placement of the clip plays the
   new loop. One undo step.
+- *Changed after 0.9.2 (GitHub issue 2):* **stretching a clip extends it** instead of repeating it.
+  A + Right, dragging its end, or Length in its panel: when the placement grows past the clip's
+  loop, the loop grows with it (new bars empty), in the same undo step. Repeats come from Duplicate
+  (Y, linked copies). Shrinking shortens only the placement, so the hidden notes come back when it's
+  stretched again. A clip that already repeated (songs from before, or a loop set shorter in the
+  roll) keeps repeating when stretched. **A + Y + Left/Right** stretches the old way: the loop stays
+  as it is and the clip repeats it (the hints say so while A, then Y, is held). Y previews: while A
+  is held, Y down shows the stretch repeating and Y up shows it extended, in either order, worked
+  out each time from the clip as it was when A went down; letting go of A keeps what's showing. "No repeat" moved
+  from A + Y to the clip panels as **Fit loop** (the roll's, under Loop length, for the placement
+  the roll was opened from; and the arrangement's, from a right-click or a long touch): the loop
+  set to what the placement plays, shorter included.
 - **Output boost** (main menu, Settings: Off, +3, +6, +9, +12 dB; kept in `settings.txt`): gain
   before the master limiter, for a device that plays quietly. Twill's mixes peak at the limiter's
   ceiling but average about -21 dBFS RMS (the demo song), some 10 dB under commercial music; on the

@@ -469,6 +469,29 @@ void PianoRollView::open_clip_settings() {
                       copy.length = std::max(unit, (copy.length + step * unit) / unit * unit);
                       app.history().change_clip(copy);
                     }});
+  // The loop made as long as the arrangement plays this clip where it was opened from: after
+  // shrinking a clip there, or to stop one repeating.
+  if (app.open_placement())
+    fields.push_back({"Fit loop",
+                      [&app, cid] {
+                        const Placement* pl = app.open_placement();
+                        const Clip* c = app.project().find_clip(cid);
+                        if (!pl || !c) return std::string("-");
+                        const Tick fit = pl->offset + pl->length;
+                        if (c->length == fit) return std::string("fits");
+                        char b[32];
+                        std::snprintf(b, sizeof b, "to %g bar%s", double(fit) / kBar, fit == kBar ? "" : "s");
+                        return std::string(b);
+                      },
+                      nullptr,
+                      [&app, cid] {
+                        const Placement* pl = app.open_placement();
+                        const Clip* c = app.project().find_clip(cid);
+                        if (!pl || !c || c->length == pl->offset + pl->length) return;
+                        Clip copy = *c;
+                        copy.length = pl->offset + pl->length;
+                        app.history().change_clip(copy);
+                      }});
   fields.push_back({"Grid", [this] { return std::string(kSnaps[snap_index_].name); },
                     [this](int step, bool) {
                       snap_index_ = std::max(0, std::min(kNumSnaps - 1, snap_index_ + step));

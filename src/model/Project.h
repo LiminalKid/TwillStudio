@@ -341,6 +341,9 @@ struct Track {
   // sound that's slow to start; above 0 late. Part of the sound, so sound presets keep it
   // (track chunk version 13).
   int timing_ms = 0;
+  // Its own swing (see swing_tick()), or kSwingSong to follow the song's. Part of the music, not the
+  // sound, so sound presets don't keep it (track chunk version 14).
+  int swing = -1;
   Modulator mods[kModulators];
   int midi_channel = 0;  // MIDI Out tracks: 0-15 (track chunk version 4)
   int midi_cc[2] = {1, 74};  // MIDI Out tracks: the controllers kParamMidiCcA/B send (version 5)
@@ -360,6 +363,20 @@ void copy_sound(const Track& from, Track& to);
 constexpr int kTimingMs = 250;  // Track::timing_ms's range, either way
 // "On the beat", "30 ms early", "12 ms late".
 std::string timing_label(int ms);
+// Swing (design §2, "Grooves"): on a grid of 16ths or 8ths, every second step plays later. The
+// amount is where that off-beat step falls in its pair of steps, in percent: 50 is straight, 66 a
+// triplet feel, 75 the most. Notes keep their places in the piano roll; they play swung.
+constexpr int kSwingSong = -1, kSwingStraight = 50, kSwingMax = 75;
+enum class SwingGrid : uint8_t { Sixteenths = 0, Eighths = 1 };
+Tick swing_unit(SwingGrid g);  // a step of the grid, in ticks
+// Where a song position plays with swing (positions are in ticks; the pairs of steps start at 0,
+// so a bar's first beat never moves), and back.
+double swing_tick(double tick, int swing, Tick unit);
+double unswing_tick(double tick, int swing, Tick unit);
+// "Off", "58%"; a track's: "Song's", "Off", "58%".
+std::string swing_label(int swing);
+std::string track_swing_label(int swing);
+const char* swing_grid_name(SwingGrid g);
 // Whether a track's sound can be kept as a preset: the synth and the sampler (not MIDI Out or a
 // plugin).
 bool has_sound_preset(const Track& t);
@@ -412,6 +429,8 @@ struct Project {
   ScaleType scale = ScaleType::Chromatic;  // for the piano roll's scale mode (file version 2)
   MixSettings mix;                         // file version 3
   MidiClock midi_clock = MidiClock::Off;   // file version 4
+  int swing = kSwingStraight;              // file version 10, with swing_grid
+  SwingGrid swing_grid = SwingGrid::Sixteenths;
   std::vector<Track> tracks;
   std::vector<Clip> clips;
   uint32_t next_clip_id = 1;

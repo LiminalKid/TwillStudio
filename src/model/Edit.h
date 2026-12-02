@@ -19,6 +19,7 @@ struct Edit {
     ChangeTrack,                      // `track_before`, `track_after`, all but the arrangement
     SetProjectParam,                  // `param`, before/after (master and effects)
     MoveTrack,                        // the track at `before` moves to `after`, the rest close up
+    SetSwing,                         // before/after = swing + 100 * swing grid
   };
   static Edit of(Kind k) {
     Edit e;
@@ -52,6 +53,8 @@ class EditHistory {
   // Master and effects settings; consecutive changes to one merge like set_track_param.
   void set_project_param(ParamId id, float value);
   void set_key_scale(int key, ScaleType scale);
+  // The song's swing (kSwingStraight to kSwingMax) and its grid; consecutive changes merge.
+  void set_swing(int swing, SwingGrid grid);
   void set_track_flags(int track, bool mute, bool solo, int voices);
   // Replaces a track's settings (instrument, samples, names...); its arrangement is kept.
   void change_track(int track, const Track& updated);

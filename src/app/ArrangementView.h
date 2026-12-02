@@ -79,6 +79,11 @@ class ArrangementView {
   int scroll_bar_ = 0, top_track_ = 0;
   int bars_per_cell_ = 1;
   bool a_used_ = false, b_used_ = false;
+  // While A is held on a clip: its clip, loop and length when the hold began. Every change works out
+  // the loop afresh from these, with Y held (repeat) or not (extend), so Y previews either way
+  // until A is let go.
+  uint32_t a_clip_ = 0;
+  Tick a_loop_ = 0, a_length_ = 0, a_offset_ = 0;
   int last_playhead_x_ = -1;
 
   // The pointer's drag: what it holds (the placement by its start, as it is now), and where from.

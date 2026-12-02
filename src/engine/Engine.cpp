@@ -720,6 +720,18 @@ void Engine::schedule(double t0, double t1) {
 
 void Engine::schedule_track(int ti, double t0, double t1, double tps) {
   const SnapTrack& t = snap_->tracks[size_t(ti)];
+  // Swing: the notes that play in [t0, t1) are those whose places, swung, fall there; each one's
+  // end is swung too, so its length changes with it. The loop's ends stay put: a note swung past
+  // the end plays at it, before the wrap, and none from before the start plays after it.
+  const int swing = t.swing;
+  const Tick unit = snap_->swing_unit;
+  if (swing > kSwingStraight) {
+    const bool loop = snap_->loop && snap_->loop_end > snap_->loop_start;
+    auto fixed = [&](double x) { return loop && (x == double(snap_->loop_start) || x == double(snap_->loop_end)); };
+    if (!fixed(t0)) t0 = unswing_tick(t0, swing, unit);
+    if (!fixed(t1)) t1 = unswing_tick(t1, swing, unit);
+    if (t1 <= t0) return;
+  }
   for (const SnapPlacement& pl : t.placements) {
     if (pl.start >= t1) break;  // placements are sorted by start
     double a = std::max(t0, double(pl.start)), b = std::min(t1, double(pl.start + pl.length));
@@ -728,12 +740,24 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
     const double len = pl.clip->length;
     double la = std::fmod(a - pl.start + pl.offset, len), lb = la + (b - a);
     double segments[2][2] = {{la, std::min(lb, len)}, {0, lb - len}};
-    for (auto& seg : segments) {
+    for (int k = 0; k < 2; ++k) {
+      const double* seg = segments[k];
       if (seg[1] <= seg[0]) continue;
       const auto& notes = pl.clip->notes;
       auto it = std::lower_bound(notes.begin(), notes.end(), seg[0],
                                  [](const Note& n, double s) { return n.start < s; });
-      for (; it != notes.end() && it->start < seg[1]; ++it) start_note(ti, *it, tps);
+      // The song position of clip time 0 in this segment.
+      const double origin = k == 0 ? a - la : a + (len - la);
+      for (; it != notes.end() && it->start < seg[1]; ++it) {
+        if (swing <= kSwingStraight) {
+          start_note(ti, *it, tps);
+          continue;
+        }
+        const double at = origin + it->start;
+        Note n = *it;
+        n.length = Tick(std::lround(swing_tick(at + it->length, swing, unit) - swing_tick(at, swing, unit)));
+        start_note(ti, n, tps);
+      }
     }
   }
 }

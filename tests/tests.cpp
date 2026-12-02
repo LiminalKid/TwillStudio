@@ -232,6 +232,87 @@ void test_track_timing_in_loop() {
   }
 }
 
+// Swing moves every second 16th later: at 66%, the off-beat of each pair of 16ths (one 16th is
+// 6000 samples at 120 BPM) plays at 66% of the pair, 7920 samples in. On-beat steps stay put.
+void test_swing() {
+  twill::Project p = make_project();
+  p.swing = 66;
+  p.clips[0].notes = {note_at(0), note_at(Q / 4), note_at(Q / 2), note_at(3 * Q / 4)};
+  Recorder rec;
+  render(p, 0.6f, &rec);
+  std::vector<double> want = {0, 7920, 12000, 19920};
+  CHECK_MSG(rec.ons.size() == want.size(), "%zu notes", rec.ons.size());
+  for (size_t i = 0; i < std::min(want.size(), rec.ons.size()); ++i)
+    CHECK_MSG(near_exact(rec.ons[i].sample, want[i]), "note %zu at %llu, want %.0f", i,
+              (unsigned long long)rec.ons[i].sample, want[i]);
+  // On 8ths, the second 8th moves instead; the 16th inside the first 8th moves with the stretch.
+  p.swing_grid = twill::SwingGrid::Eighths;
+  rec.ons.clear();
+  render(p, 0.6f, &rec);
+  want = {0, 7920, 15840, 19920};
+  CHECK_MSG(rec.ons.size() == want.size(), "8ths: %zu notes", rec.ons.size());
+  for (size_t i = 0; i < std::min(want.size(), rec.ons.size()); ++i)
+    CHECK_MSG(near_exact(rec.ons[i].sample, want[i]), "8ths: note %zu at %llu, want %.0f", i,
+              (unsigned long long)rec.ons[i].sample, want[i]);
+  // A track can play straight under a swung song, or swing on its own.
+  p.swing_grid = twill::SwingGrid::Sixteenths;
+  p.tracks[0].swing = twill::kSwingStraight;
+  rec.ons.clear();
+  render(p, 0.6f, &rec);
+  CHECK(rec.ons.size() == 4 && near_exact(rec.ons[1].sample, 6000));
+  p.swing = twill::kSwingStraight;
+  p.tracks[0].swing = 75;
+  rec.ons.clear();
+  render(p, 0.6f, &rec);
+  CHECK(rec.ons.size() == 4 && near_exact(rec.ons[1].sample, 9000));
+}
+
+// The warp and its inverse; a note's length is its swung end less its swung start.
+void test_swing_ticks() {
+  const twill::Tick u = Q / 4;
+  for (int s : {50, 58, 66, 75})
+    for (double t : {-1000.0, 0.0, 100.0, 239.0, 240.0, 300.0, 479.0, 480.0, 1234.5, 99999.0}) {
+      const double w = twill::swing_tick(t, s, u);
+      CHECK_MSG(std::fabs(twill::unswing_tick(w, s, u) - t) < 1e-6, "%d%% at %.1f", s, t);
+    }
+  CHECK(twill::swing_tick(2 * u, 66, u) == 2 * u);  // pairs start where they did
+  CHECK(std::fabs(twill::swing_tick(u, 66, u) - 2 * u * 0.66) < 1e-9);
+  // A 16th on the beat stretches to 66% of the pair; the off-beat 16th shrinks to 34%.
+  CHECK(std::fabs(twill::swing_tick(u, 66, u) - twill::swing_tick(0, 66, u) - 316.8) < 1e-9);
+  CHECK(std::fabs(twill::swing_tick(2 * u, 66, u) - twill::swing_tick(u, 66, u) - 163.2) < 1e-9);
+}
+
+// Swing in a loop: nothing is lost or played twice, even when the loop ends where a swung note
+// would play (it plays at the end, before the wrap) or starts in the middle of a pair of 16ths.
+void test_swing_in_loop() {
+  for (twill::Tick ls : {twill::Tick(0), twill::Tick(Q / 8)})
+    for (twill::Tick le : {4 * Q, 4 * Q - Q / 8}) {
+      twill::Project p = make_project();
+      p.loop = true;
+      p.loop_start = ls;
+      p.loop_end = le;
+      p.swing = 75;
+      for (int i = 0; i < 16; ++i) p.clips[0].notes.push_back(note_at(i * Q / 4, uint8_t(40 + i)));
+      Recorder rec;
+      render(p, 6.0f, &rec);
+      // Which pass each note falls in: the first runs from 0 to the loop's end, the rest its length.
+      const double first = double(le) / Q * 24000, pass = double(le - ls) / Q * 24000;
+      const int passes = int((288000 - first) / pass);  // whole passes after the first
+      std::vector<std::vector<int>> got(size_t(passes + 2));
+      for (const auto& on : rec.ons) {
+        const size_t k = on.sample < first ? 0 : 1 + size_t((on.sample - first) / pass);
+        if (k < got.size()) got[k].push_back(on.pitch - 40);
+      }
+      for (int k = 0; k <= passes; ++k) {
+        std::vector<int> want;
+        for (int i = 0; i < 16; ++i)
+          if (i * Q / 4 < le && (k == 0 || i * Q / 4 >= ls)) want.push_back(i);
+        CHECK_MSG(got[size_t(k)] == want, "loop %lld-%lld, pass %d: %zu notes, want %zu", (long long)ls,
+                  (long long)le, k, got[size_t(k)].size(), want.size());
+      }
+    }
+}
+
 void test_placement_loops_its_clip() {
   // A half-bar clip placed at bar 2 for two bars: plays four times.
   twill::Project p = make_project(1, 2 * Q, 0);
@@ -339,6 +420,9 @@ twill::Project rich_project() {
   p.tracks[0].voices = 4;
   p.tracks[0].pan = -0.4f;
   p.tracks[0].timing_ms = -37;
+  p.tracks[0].swing = 61;
+  p.swing = 57;
+  p.swing_grid = twill::SwingGrid::Eighths;
   p.mix.reverb_lofi = true;
   p.mix.delay_width = 0.25f;
   p.tracks[1].mute = true;
@@ -2951,6 +3035,7 @@ void test_sound_preset_file() {
   src.pan = 0.5f;
   src.send_delay = 0.7f;
   src.timing_ms = -42;  // part of the sound
+  src.swing = 70;       // not: the music's
   const std::vector<uint8_t> bytes = twill::save_sound(src, "Crunchy Kit");
   twill::Track got;
   std::string err;
@@ -2966,6 +3051,7 @@ void test_sound_preset_file() {
   CHECK(dest.level == p.tracks[0].level && dest.pan == p.tracks[0].pan && dest.name == p.tracks[0].name);
   CHECK(dest.sampler == src.sampler && dest.tone == src.tone && dest.voices == 0 && dest.mods[2] == src.mods[2]);
   CHECK(dest.timing_ms == -42);
+  CHECK(dest.swing == p.tracks[0].swing);
   // Not a sound: refused with a reason.
   std::vector<uint8_t> junk = {1, 2, 3};
   CHECK(!twill::load_sound(junk.data(), junk.size(), got, err) && !err.empty());
@@ -3085,7 +3171,7 @@ void test_ui_lane_velocity_and_automation() {
   ui.tap(twill::kRight);            // an empty cell, so X opens the clip panel
   ui.tap(twill::kX);
   CHECK(ui.app.inspector_open());
-  for (int i = 0; i < 5; ++i) ui.tap(twill::kDown);  // from Loop length past Grid, Key, Scale, Fold, to Lane
+  CHECK(ui.go_to_row("Lane"));
   ui.tap(twill::kRight);   // Velocity -> Harmonics
   ui.tap(twill::kRight);   // -> Timbre
   ui.tap(twill::kX);
@@ -3166,8 +3252,8 @@ void test_ui_menu_opens_project() {
   CHECK(!ui.app.inspector_open());
 }
 
-// In the arrangement, A + Right plays a clip for longer (repeating it); A + Y then makes its loop
-// that long instead, so it doesn't repeat.
+// In the arrangement, A + Y + Right plays a clip for longer, repeating its loop (which stays as
+// it is); the clip panel's Fit loop then makes the loop that long, so it doesn't repeat.
 void test_ui_arrange_no_repeat() {
   UiDriver ui;  // the cursor starts on the Kick's clip (one bar, played for eight)
   const twill::Placement pl = ui.app.project().tracks[0].arrangement[0];
@@ -3177,21 +3263,108 @@ void test_ui_arrange_no_repeat() {
   const Tick loop = c->length;
   const size_t notes = c->notes.size();
   ui.step(twill::kA);
-  ui.step(twill::kA | twill::kRight);
-  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kY);
+  ui.step(twill::kA | twill::kY | twill::kRight);
   ui.step(twill::kA | twill::kY);
   ui.step(twill::kA);
   ui.step(0);
   const twill::Placement& now = ui.app.project().tracks[0].arrangement[0];
   CHECK_MSG(now.length == pl.length + 4 * Q, "plays %d", int(now.length));
   c = ui.app.project().find_clip(pl.clip_id);
-  CHECK_MSG(c && c->length == now.offset + now.length && c->length != loop, "loop %d", c ? int(c->length) : -1);
-  CHECK(c && c->notes.size() == notes);  // the notes stay
+  CHECK_MSG(c && c->length == loop, "loop %d", c ? int(c->length) : -1);  // repeats
   CHECK(ui.app.project().tracks[0].arrangement.size() == 1);  // Y didn't duplicate
+  ui.tap(twill::kX);  // open it in the roll
+  ui.tap(twill::kRight);  // an empty cell, so X opens the clip panel
+  ui.tap(twill::kX);
+  CHECK(ui.go_to_row("Fit loop"));
+  ui.tap(twill::kA);
+  c = ui.app.project().find_clip(pl.clip_id);
+  CHECK_MSG(c && c->length == now.offset + now.length, "loop %d", c ? int(c->length) : -1);
+  CHECK(c && c->notes.size() == notes);  // the notes stay
+  ui.tap(twill::kX, twill::kSelect);  // close the panel
   ui.tap(twill::kB, twill::kSelect);  // one undo: the loop back
   ui.tap(twill::kB, twill::kSelect);  // and the length
   c = ui.app.project().find_clip(pl.clip_id);
   CHECK(c && c->length == loop && ui.app.project().tracks[0].arrangement[0].length == pl.length);
+}
+
+// A new clip stretched with A + Right gets a longer loop, not repeats; shrinking it leaves the loop,
+// so stretching back shows the same notes. Each stretch is one undo step, loop and all.
+void test_ui_arrange_stretch_extends() {
+  UiDriver ui;
+  const Tick bar = 4 * Q;
+  const size_t before = ui.app.project().tracks[0].arrangement.size();
+  // Past the end of the Kick's clips: a new clip there.
+  Tick end = 0;
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement) end = std::max(end, p.start + p.length);
+  for (int i = 0; i < int(end / bar) + 1; ++i) ui.tap(twill::kRight);
+  ui.tap(twill::kA);
+  const auto& arr = ui.app.project().tracks[0].arrangement;
+  CHECK_MSG(arr.size() == before + 1, "%zu placements", arr.size());
+  if (arr.size() != before + 1) return;
+  const twill::Placement pl = arr.back();
+  CHECK(pl.length == bar);
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  ui.step(0);
+  const twill::Placement* now = nullptr;
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+    if (p.start == pl.start) now = &p;
+  const twill::Clip* c = ui.app.project().find_clip(pl.clip_id);
+  CHECK(now && c && now->length == 3 * bar && c->length == 3 * bar);
+  // Shrink: the placement only.
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kLeft);
+  ui.step(twill::kA);
+  ui.step(0);
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+    if (p.start == pl.start) now = &p;
+  c = ui.app.project().find_clip(pl.clip_id);
+  CHECK(now && c && now->length == 2 * bar && c->length == 3 * bar);
+  // Undo the shrink, then the stretch (both bars, with the loop).
+  ui.tap(twill::kB, twill::kSelect);
+  ui.tap(twill::kB, twill::kSelect);
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+    if (p.start == pl.start) now = &p;
+  c = ui.app.project().find_clip(pl.clip_id);
+  CHECK_MSG(now && c && now->length == bar && c->length == bar, "plays %d, loop %d", now ? int(now->length) : -1,
+            c ? int(c->length) : -1);
+}
+
+// While A is held, Y previews: down, the stretched clip repeats its loop; up, its new bars are
+// empty again. Letting go of A keeps whichever it is, as one undo step.
+void test_ui_arrange_repeat_preview() {
+  UiDriver ui;
+  const Tick bar = 4 * Q;
+  Tick end = 0;
+  for (const twill::Placement& p : ui.app.project().tracks[0].arrangement) end = std::max(end, p.start + p.length);
+  for (int i = 0; i < int(end / bar) + 1; ++i) ui.tap(twill::kRight);
+  ui.tap(twill::kA);  // a new one-bar clip
+  const twill::Placement pl = ui.app.project().tracks[0].arrangement.back();
+  auto now = [&] {
+    for (const twill::Placement& p : ui.app.project().tracks[0].arrangement)
+      if (p.start == pl.start) return std::make_pair(p.length, ui.app.project().find_clip(p.clip_id)->length);
+    return std::make_pair(Tick(-1), Tick(-1));
+  };
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kRight);
+  ui.step(twill::kA);
+  CHECK(now() == std::make_pair(3 * bar, 3 * bar));  // extended
+  ui.step(twill::kA | twill::kY);
+  CHECK(now() == std::make_pair(3 * bar, bar));  // repeating
+  ui.step(twill::kA);
+  CHECK(now() == std::make_pair(3 * bar, 3 * bar));  // empty bars again
+  ui.step(twill::kA | twill::kY);
+  ui.step(twill::kY);  // A up first: repeating, kept
+  ui.step(0);
+  CHECK(now() == std::make_pair(3 * bar, bar));
+  ui.tap(twill::kB, twill::kSelect);  // one undo: the clip as it was
+  CHECK(now() == std::make_pair(bar, bar));
 }
 
 // Select all in the roll: Y + A, or the clip panel's row.
@@ -3261,8 +3434,8 @@ void test_ui_settings_order() {
   ui.tap(twill::kMenu);
   std::string got;
   for (const twill::InspectorField& f : ui.app.inspector_fields()) got += (got.empty() ? "" : ", ") + f.label;
-  const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Music, Tempo, Key, "
-                           "Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, Settings, Theme, New song "
+  const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Music, Tempo, Swing, "
+                           "Swing on, Key, Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, Settings, Theme, New song "
                            "names, Output boost, Audio buffer, Help, Controls, About, Quit Twill";
   CHECK_MSG(got == want, "%s", got.c_str());
   CHECK(ui.app.inspector_title() == "Main menu");
@@ -5345,6 +5518,8 @@ int main(int argc, char** argv) {
       {"timing_at_120", test_timing_at_120},
       {"chiptune_arpeggio", test_chiptune_arpeggio},
       {"ui_settings_order", test_ui_settings_order},
+      {"ui_arrange_stretch_extends", test_ui_arrange_stretch_extends},
+      {"ui_arrange_repeat_preview", test_ui_arrange_repeat_preview},
       {"ui_arrange_no_repeat", test_ui_arrange_no_repeat},
       {"ui_output_boost", test_ui_output_boost},
       {"fit_text", test_fit_text},
@@ -5366,6 +5541,9 @@ int main(int argc, char** argv) {
       {"loop_region", test_loop_region},
       {"track_timing", test_track_timing},
       {"track_timing_in_loop", test_track_timing_in_loop},
+      {"swing", test_swing},
+      {"swing_ticks", test_swing_ticks},
+      {"swing_in_loop", test_swing_in_loop},
       {"placement_loops_its_clip", test_placement_loops_its_clip},
       {"placement_offset", test_placement_offset},
       {"probability", test_probability},

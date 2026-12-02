@@ -14,6 +14,19 @@ namespace {
 constexpr float kRulerH = 22, kHeaderW = 128, kRowH = 46, kBarW = 64;
 constexpr float kNameSize = 20, kSmallSize = 12, kRulerText = 14;
 constexpr float kNameBaseline = 21, kEngineBaseline = 37;  // from the top of the row
+
+// A clip stretched longer in the arrangement gets a longer loop to match, its new bars empty, rather
+// than repeating (Duplicate repeats it). Shrinking leaves the loop alone, so notes past the new end
+// come back when it's stretched again; a clip that already repeated (as songs from before did, and
+// as a loop set shorter in the roll does) keeps repeating. Call after changing the placement's
+// length from `old_length`, inside the same undo group.
+void grow_loop(EditHistory& h, const Project& p, const Placement& pl, Tick old_length) {
+  const Clip* c = p.find_clip(pl.clip_id);
+  if (!c || pl.offset + old_length > c->length || pl.offset + pl.length <= c->length) return;
+  Clip copy = *c;
+  copy.length = pl.offset + pl.length;
+  h.change_clip(copy);
+}
 }  // namespace
 
 ArrangementView::Layout ArrangementView::layout() const {
@@ -218,6 +231,16 @@ void ArrangementView::open_main_menu() {
                       return std::string(b);
                     },
                     [&app](int step, bool coarse) { app.history().set_tempo(app.project().tempo + step * (coarse ? 10 : 1)); }});
+  // Swing: every second 16th (or 8th) later; tracks can have their own on the sound page.
+  fields.push_back({"Swing", [&app] { return swing_label(app.project().swing); },
+                    [&app](int step, bool coarse) {
+                      app.history().set_swing(app.project().swing + step * (coarse ? 5 : 1), app.project().swing_grid);
+                    }});
+  fields.push_back({"Swing on", [&app] { return std::string(swing_grid_name(app.project().swing_grid)); },
+                    [&app](int, bool) {
+                      const SwingGrid g = app.project().swing_grid == SwingGrid::Eighths ? SwingGrid::Sixteenths : SwingGrid::Eighths;
+                      app.history().set_swing(app.project().swing, g);
+                    }});
   fields.push_back({"Key", [&app] { return std::string(key_name(app.project().key)); },
                     [&app](int step, bool) { app.history().set_key_scale(app.project().key + step + 12, app.project().scale); }});
   fields.push_back({"Scale", [&app] { return std::string(scale_name(app.project().scale)); },
@@ -274,6 +297,7 @@ void ArrangementView::handle_input() {
   // A: create or select; held: resize (or change engine on the header).
   if (in.pressed(kA)) {
     a_used_ = false;
+    a_clip_ = 0;
     h.begin_gesture();
     if (cursor_bar_ >= 0 && pi < 0) {
       h.add_clip(track, kBar, cursor_bar_ * kBar);
@@ -285,7 +309,18 @@ void ArrangementView::handle_input() {
     if (step && cursor_bar_ < 0) {
       app_.step_sound(track, step);
       a_used_ = true;
-    } else if (step && pi >= 0) {
+    }
+    if (pi >= 0 && a_clip_ == 0) {  // the hold's first moment on a clip: how it was
+      const Placement& pl = arr[size_t(pi)];
+      if (const Clip* c = p.find_clip(pl.clip_id)) {
+        a_clip_ = c->id;
+        a_loop_ = c->length;
+        a_length_ = pl.length;
+        a_offset_ = pl.offset;
+      }
+    }
+    bool changed = false;
+    if (step && pi >= 0) {
       Placement& pl = arr[size_t(pi)];
       Tick len = std::max(kBar, pl.length + step * kBar);
       // Don't run into the next clip.
@@ -293,20 +328,19 @@ void ArrangementView::handle_input() {
         if (o.start > pl.start) len = std::min(len, o.start - pl.start);
       pl.length = len;
       h.set_arrangement(track, arr);
-      a_used_ = true;
+      changed = true;
     }
-    // Y: no repeats. The clip's loop becomes as long as the placement plays it (its notes stay
-    // where they are; a longer loop has empty bars at its end, a shorter one hides later notes).
-    // Every placement of the clip plays the new loop.
-    if (in.pressed(kY) && pi >= 0) {
-      const Placement& pl = arr[size_t(pi)];
-      if (const Clip* c = p.find_clip(pl.clip_id)) {
+    if ((in.pressed(kY) || in.released(kY)) && pi >= 0) changed = true;
+    if (changed && a_clip_) {
+      // The loop: with Y held, as it was, so a longer clip repeats it; without, grown to what the
+      // clip plays when it's longer than it was and wasn't repeating (see grow_loop()).
+      const Tick plays = a_offset_ + arr[size_t(pi)].length;
+      const bool repeated = a_offset_ + a_length_ > a_loop_;
+      const Tick loop = in.held(kY) || repeated ? a_loop_ : std::max(a_loop_, plays);
+      if (const Clip* c = p.find_clip(a_clip_); c && c->length != loop) {
         Clip copy = *c;
-        copy.length = pl.offset + pl.length;
-        if (copy.length != c->length) h.change_clip(copy);
-        char b[64];
-        std::snprintf(b, sizeof b, "Loop %g bars: no repeats", double(copy.length) / kBar);
-        app_.message(b);
+        copy.length = loop;
+        h.change_clip(copy);
       }
       a_used_ = true;
     }
@@ -436,8 +470,11 @@ void ArrangementView::tick() {
 
 std::vector<Hint> ArrangementView::hints() const {
   const InputTracker& in = app_.input();
-  if (in.held(kA)) return cursor_bar_ < 0 ? std::vector<Hint>{{"Left/Right", "engine"}}
-                                          : std::vector<Hint>{{"Left/Right", "clip length"}, {"Y", "no repeat"}};
+  if (in.held(kA)) {
+    if (cursor_bar_ < 0) return {{"Left/Right", "engine"}};
+    if (in.held(kY)) return {{"Left/Right", "repeat"}};
+    return {{"Left/Right", "length"}, {"Y", "repeat"}};
+  }
   if (in.held(kB)) return {{"Left/Right", "move clip"}, {"release", "delete"}};
   if (in.held(kL) || in.held(kR)) return {{"Left/Right", "zoom"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
   if (cursor_bar_ < 0) return {{"A+Left/Right", "engine"}, {"X", "track settings"}, {"Select+Right", "roll"}};
@@ -673,11 +710,41 @@ void ArrangementView::open_clip_menu(int track, Tick start) {
                       if (i < 0) return;
                       std::vector<Placement> arr = app.project().tracks[size_t(track)].arrangement;
                       Placement& pl = arr[size_t(i)];
+                      const Tick old = pl.length;
                       Tick len = std::max(kBar, pl.length + step * kBar);
                       for (const Placement& o : arr)
                         if (o.start > pl.start) len = std::min(len, o.start - pl.start);
                       pl.length = len;
+                      app.history().begin_group();
                       app.history().set_arrangement(track, arr);
+                      grow_loop(app.history(), app.project(), pl, old);
+                      app.history().end_group();
+                    }});
+  // The clip's loop made as long as this placement plays it (its notes stay where they are; a longer
+  // loop has empty bars at its end, a shorter one hides later notes): after shrinking a clip, or to
+  // stop one repeating. Every placement of the clip plays the new loop.
+  fields.push_back({"Fit loop",
+                    [&app, track, start, find] {
+                      const int i = find(start);
+                      if (i < 0) return std::string("-");
+                      const Placement& pl = app.project().tracks[size_t(track)].arrangement[size_t(i)];
+                      const Clip* c = app.project().find_clip(pl.clip_id);
+                      if (!c || c->length == pl.offset + pl.length) return std::string("fits");
+                      return std::string("press A");
+                    },
+                    nullptr,
+                    [&app, track, start, find] {
+                      const int i = find(start);
+                      if (i < 0) return;
+                      const Placement& pl = app.project().tracks[size_t(track)].arrangement[size_t(i)];
+                      const Clip* c = app.project().find_clip(pl.clip_id);
+                      if (!c) return;
+                      Clip copy = *c;
+                      copy.length = pl.offset + pl.length;
+                      if (copy.length != c->length) app.history().change_clip(copy);
+                      char b[64];
+                      std::snprintf(b, sizeof b, "Loop %g bar%s", double(copy.length) / kBar, copy.length == kBar ? "" : "s");
+                      app.message(b);
                     }});
   fields.push_back({"Duplicate (linked)", [] { return std::string("press A"); }, nullptr, [this, &app, track, start, find] {
                       const int i = find(start);
@@ -851,7 +918,13 @@ void ArrangementView::pointer(const Gesture& g) {
         for (const Placement& o : arr)
           if (o.start > it->start) len = std::min(len, o.start - it->start);
         if (len == it->length) return;
+        const Tick old = it->length;
         it->length = len;
+        h.set_arrangement(drag_track_, arr);
+        grow_loop(h, app_.project(), *it, old);
+        follow_cursor();
+        app_.invalidate(content);
+        return;
       } else {
         const Tick start = std::max<Tick>(0, orig_start_ + bars * kBar);
         if (start == it->start) return;
