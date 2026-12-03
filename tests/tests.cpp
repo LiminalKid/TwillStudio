@@ -3339,6 +3339,82 @@ void test_ui_arrange_stretch_extends() {
             c ? int(c->length) : -1);
 }
 
+// A clip stretched or moved past the side of the view, with buttons or the pointer: the view follows
+// its moving end (GitHub issue 4).
+void test_ui_arrange_edge_follows() {
+  using twill::PointerEvent;
+  using twill::Tick;
+  const Tick bar = 4 * twill::kTicksPerQuarter;
+  auto in_view = [](twill::ArrangementView& arr, int track, int b) {
+    const twill::Rect r = arr.bar_rect(track, b);
+    return !r.empty() && r.right() <= arr.ruler_rect().right();
+  };
+  {
+    UiDriver ui;
+    twill::ArrangementView& arr = ui.app.arrangement();
+    const auto& snare = ui.app.project().tracks[1].arrangement;
+    CHECK(snare.size() == 1 && snare[0].start == 2 * bar);
+    ui.tap(twill::kDown);
+    ui.tap(twill::kRight);
+    ui.tap(twill::kRight);
+    CHECK(arr.cursor_bar() == 2 && arr.scroll_bar() == 0);
+    // A + Right until it reaches well past the right side.
+    ui.step(twill::kA);
+    for (int i = 0; i < 24; ++i) {
+      ui.step(twill::kA | twill::kRight);
+      ui.step(twill::kA);
+      const int last = int((snare[0].start + snare[0].length - 1) / bar);
+      CHECK_MSG(in_view(arr, 1, last), "step %d: bar %d, view from %d", i, last, arr.scroll_bar());
+    }
+    ui.step(0);
+    CHECK(snare[0].length > 20 * bar && arr.scroll_bar() > 0);
+    // B + Left: its start in view as it goes.
+    ui.step(twill::kB);
+    ui.step(twill::kB | twill::kLeft);
+    ui.step(twill::kB);
+    CHECK(snare[0].start == bar && in_view(arr, 1, 1));
+    ui.step(twill::kB | twill::kRight);
+    ui.step(twill::kB);
+    const int last = int((snare[0].start + snare[0].length - 1) / bar);
+    CHECK(snare[0].start == 2 * bar && in_view(arr, 1, last));
+    ui.step(0);
+  }
+  {
+    // The pointer: its end taken past the right side and held there, the view scrolls and the clip
+    // grows with it, a bar at a time; back from the side, it stops.
+    UiDriver ui;
+    twill::ArrangementView& arr = ui.app.arrangement();
+    const auto& snare = ui.app.project().tracks[1].arrangement;
+    ui.tap(twill::kLeft, twill::kL);  // zoomed out: twelve bars in view
+    const Tick length = snare[0].length;
+    const int end_bar = int((snare[0].start + length) / bar);
+    const twill::Rect e = arr.bar_rect(1, end_bar);
+    const int y = e.y + e.h / 2, right = arr.ruler_rect().right();
+    CHECK(!e.empty());
+    ui.pointer(PointerEvent::Down, e.x - 2, y);
+    ui.step(0);
+    ui.pointer(PointerEvent::Move, e.x + 20, y);
+    ui.step(0);
+    ui.pointer(PointerEvent::Move, right + 10, y);
+    ui.step(0);
+    const Tick reached = snare[0].length;
+    for (int i = 0; i < 40; ++i) ui.step(0);  // 640 ms
+    CHECK_MSG(arr.scroll_bar() >= 3 && snare[0].length >= reached + 3 * bar, "view from %d, %d bars",
+              arr.scroll_bar(), int(snare[0].length / bar));
+    CHECK(in_view(arr, 1, int((snare[0].start + snare[0].length - 1) / bar)));
+    ui.pointer(PointerEvent::Move, (e.x + right) / 2, y);
+    ui.step(0);
+    const int view = arr.scroll_bar();
+    for (int i = 0; i < 20; ++i) ui.step(0);
+    CHECK(arr.scroll_bar() == view);
+    ui.pointer(PointerEvent::Up, (e.x + right) / 2, y);
+    ui.step(0);
+    // One undo: back to how it was.
+    ui.app.history().undo();
+    CHECK(snare[0].length == length);
+  }
+}
+
 // While A is held, Y previews: down, the stretched clip repeats its loop; up, its new bars are
 // empty again. Letting go of A keeps whichever it is, as one undo step.
 void test_ui_arrange_repeat_preview() {
@@ -3702,6 +3778,19 @@ void test_ui_battery() {
   ui.platform.advance_ms(App::kBatteryPollUs / 1000 + 1000);
   ui.step(0);
   CHECK(ui.app.battery_text() == "90%");
+  // While REC shows, the readout gives way to it: the bar is as it is with the battery off.
+  ui.app.toggle_recording();
+  ui.step(0);
+  const std::vector<uint32_t> rec_bar = top_bar();
+  ui.app.set_battery_shown(false);
+  ui.step(0);
+  CHECK(top_bar() == rec_bar);
+  ui.app.set_battery_shown(true);
+  ui.step(0);
+  CHECK(top_bar() == rec_bar);
+  ui.app.toggle_recording();
+  ui.step(0);
+  CHECK(top_bar() != rec_bar);
 
   // Kept for the next start; and off stays out of settings.txt.
   {
@@ -5755,6 +5844,7 @@ int main(int argc, char** argv) {
       {"ui_settings_order", test_ui_settings_order},
       {"ui_arrange_stretch_extends", test_ui_arrange_stretch_extends},
       {"ui_arrange_repeat_preview", test_ui_arrange_repeat_preview},
+      {"ui_arrange_edge_follows", test_ui_arrange_edge_follows},
       {"ui_arrange_no_repeat", test_ui_arrange_no_repeat},
       {"ui_output_boost", test_ui_output_boost},
       {"power_supply", test_power_supply},

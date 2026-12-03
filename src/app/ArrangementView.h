@@ -63,7 +63,8 @@ class ArrangementView {
   int bar_x(const Layout& l, double bar) const;
   // The placement covering the cursor's bar on the cursor's track, or -1.
   int placement_at(int track, int bar) const;
-  void clamp_scroll(const Layout& l);
+  void clamp_scroll(const Layout& l);  // the cursor in view, and edge_bar_ if it's set
+  void drag_to(const Layout& l, int x);  // the pointer's Move or Resize, to x
   void follow_cursor();  // the roll opens the clip under the cursor
   bool duplicate(int track, int pi);  // Y: a linked copy after the clip; false if there's no room
   void remove(int track, int pi);
@@ -85,12 +86,19 @@ class ArrangementView {
   uint32_t a_clip_ = 0;
   Tick a_loop_ = 0, a_length_ = 0, a_offset_ = 0;
   int last_playhead_x_ = -1;
+  // While A or B moves a clip's end or the whole clip: the bar of its edge that's moving, kept in
+  // view (ahead of the cursor, which stays on the clip's first bar). -1 otherwise.
+  int edge_bar_ = -1;
 
   // The pointer's drag: what it holds (the placement by its start, as it is now), and where from.
   enum class Drag { None, Move, Resize, Scroll } drag_ = Drag::None;
   bool grabbed_ = false, grabbed_end_ = false, pressed_empty_ = false, pointer_group_ = false;
   int drag_track_ = -1;
   Tick drag_start_ = 0, orig_start_ = 0, orig_length_ = 0;
+  // Where the drag began (x, and the view's first bar), where it is now, and when the view last
+  // scrolled itself because it was held at an edge.
+  int drag_x0_ = 0, drag_scroll0_ = 0, drag_x_ = 0;
+  uint64_t edge_scroll_us_ = 0;
   float scroll_tracks_ = 0, scroll_bars_ = 0, pinch_ = 0;
 };
 

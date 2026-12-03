@@ -2007,12 +2007,13 @@ void App::draw_top_bar(Canvas& c) {
   }
   // The transport, for the pointer: from the triangle (or VOICES FULL) to the tempo.
   transport_rect_ = Rect{int(x_right - u(4)), r.y, r.right() - int(x_right - u(4)), r.h};
-  // The battery, if the user asked for it: just left of the transport, where it keeps its place
-  // when REC comes and goes. It gives way to the tabs on a narrow screen (and the track name gives
-  // way to it). It stands closer to its neighbours than the rest of the bar, which on a 640 x 480
-  // screen leaves a short track name whole.
+  // The battery, if the user asked for it: just left of the transport. It gives way to the tabs on
+  // a narrow screen (and the track name gives way to it), and to REC while recording, which matters
+  // more then and would otherwise leave no room for the track name at 640 x 480. It stands closer
+  // to its neighbours than the rest of the bar, which on a 640 x 480 screen leaves a short track
+  // name whole.
   float name_gap = gap;  // between the track name and what's right of it
-  const std::string battery = battery_text();
+  const std::string battery = recording_ || sampling_ ? std::string() : battery_text();
   if (!battery.empty()) {
     float tabs_end = r.x + u(6);
     for (View v : kTabViews) tabs_end += fb.measure(tab_name(v)) + u(16);
@@ -2020,10 +2021,8 @@ void App::draw_top_bar(Canvas& c) {
     const int bolt_h = fb.cap_height(), bolt_w = int(bolt_h * 0.65f + 0.5f);
     const float bolt = battery_.charging ? bolt_w + u(2) : 0;
     const float w = bolt + fb.measure(battery.c_str());
-    // REC, drawn left of it while recording, needs its room too (its words and its dot).
-    const float rec = recording_ || sampling_ ? gap + fb.measure("REC") + u(4) + u(8) : 0;
     const float beside = u(8);
-    if (x_right - beside - w - rec > tabs_end + gap) {
+    if (x_right - beside - w > tabs_end + gap) {
       x_right -= beside + w;
       name_gap = beside;
       const bool low = !battery_.charging && battery_.percent <= kBatteryLow;

@@ -95,8 +95,13 @@ void ArrangementView::paste() {
 
 void ArrangementView::clamp_scroll(const Layout& l) {
   const int visible_bars = std::max(1, l.grid.w / l.bar_w);
-  if (cursor_bar_ >= 0 && cursor_bar_ < scroll_bar_) scroll_bar_ = cursor_bar_;
-  if (cursor_bar_ >= scroll_bar_ + visible_bars) scroll_bar_ = cursor_bar_ - visible_bars + 1;
+  auto show = [&](int bar) {
+    if (bar < 0) return;
+    if (bar < scroll_bar_) scroll_bar_ = bar;
+    if (bar >= scroll_bar_ + visible_bars) scroll_bar_ = bar - visible_bars + 1;
+  };
+  show(cursor_bar_);
+  show(edge_bar_);  // second, so it wins when a clip is wider than the view
   const int visible_tracks = std::max(1, l.grid.h / l.row_h);
   const int t = app_.track();
   if (t < top_track_) top_track_ = t;
@@ -294,6 +299,8 @@ void ArrangementView::handle_input() {
 
   const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
   std::vector<Placement> arr = p.tracks[size_t(track)].arrangement;
+  if (!in.held(kA) && !in.held(kB)) edge_bar_ = -1;
+  auto last_bar = [](const Placement& pl) { return int((pl.start + pl.length - 1) / kBar); };
 
   // A: create or select; held: resize (or change engine on the header).
   if (in.pressed(kA)) {
@@ -330,6 +337,8 @@ void ArrangementView::handle_input() {
       pl.length = len;
       h.set_arrangement(track, arr);
       changed = true;
+      edge_bar_ = last_bar(pl);
+      moved = true;
     }
     if ((in.pressed(kY) || in.released(kY)) && pi >= 0) changed = true;
     if (changed && a_clip_) {
@@ -368,6 +377,8 @@ void ArrangementView::handle_input() {
         cursor_bar_ += step;
         moved = true;
       }
+      // The end it's moving towards in view.
+      edge_bar_ = step > 0 ? last_bar(arr[size_t(pi)]) : int(arr[size_t(pi)].start / kBar);
       b_used_ = true;
     }
   }
@@ -457,8 +468,54 @@ void ArrangementView::remove(int track, int pi) {
   app_.message("Clip removed");
 }
 
+void ArrangementView::drag_to(const Layout& l, int x) {
+  EditHistory& h = app_.history();
+  const Rect content = app_.content_rect();
+  if (drag_track_ < 0 || drag_track_ >= int(app_.project().tracks.size())) return;
+  // Whole bars from where it was taken hold of, counting the bars the view has scrolled since.
+  const int bars = int(std::floor(float(x - drag_x0_) / l.bar_w + 0.5f)) + scroll_bar_ - drag_scroll0_;
+  std::vector<Placement> arr = app_.project().tracks[size_t(drag_track_)].arrangement;
+  auto it = std::find_if(arr.begin(), arr.end(), [&](const Placement& p) { return p.start == drag_start_; });
+  if (it == arr.end()) return;
+  if (drag_ == Drag::Resize) {
+    Tick len = std::max(kBar, orig_length_ + bars * kBar);
+    for (const Placement& o : arr)
+      if (o.start > it->start) len = std::min(len, o.start - it->start);
+    if (len == it->length) return;
+    const Tick old = it->length;
+    it->length = len;
+    h.set_arrangement(drag_track_, arr);
+    grow_loop(h, app_.project(), *it, old);
+  } else {
+    const Tick start = std::max<Tick>(0, orig_start_ + bars * kBar);
+    if (start == it->start) return;
+    for (const Placement& o : arr)
+      if (&o != &*it && start < o.start + o.length && o.start < start + it->length) return;  // no room
+    cursor_bar_ += int((start - it->start) / kBar);
+    it->start = drag_start_ = start;
+    h.set_arrangement(drag_track_, arr);
+  }
+  follow_cursor();
+  app_.invalidate(content);
+}
+
 void ArrangementView::tick() {
   const Layout l = layout();
+  // A clip dragged to (or past) either side of the bars: the view scrolls a bar at a time while it's
+  // held there, and the clip goes with it.
+  if (drag_ == Drag::Move || drag_ == Drag::Resize) {
+    const int zone = std::max(int(app_.u(12)), l.bar_w / 3);
+    const int dir = drag_x_ >= l.grid.right() - zone ? 1 : drag_x_ < l.grid.x + zone && scroll_bar_ > 0 ? -1 : 0;
+    const uint64_t now = app_.platform().micros();
+    if (!dir) {
+      edge_scroll_us_ = now;
+    } else if (now - edge_scroll_us_ >= 150000) {
+      edge_scroll_us_ = now;
+      scroll_bar_ = std::max(0, std::min(9999, scroll_bar_ + dir));
+      app_.invalidate(app_.content_rect());
+      drag_to(l, drag_x_);
+    }
+  }
   int x = -1;
   if (app_.engine().playing()) x = bar_x(l, double(app_.engine().position()) / kBar);
   if (x != last_playhead_x_) {
@@ -900,6 +957,9 @@ void ArrangementView::pointer(const Gesture& g) {
       if (!content.contains(g.start_x, g.start_y)) return;
       if (grabbed_) {
         drag_ = grabbed_end_ ? Drag::Resize : Drag::Move;
+        drag_x0_ = drag_x_ = g.start_x;
+        drag_scroll0_ = scroll_bar_;
+        edge_scroll_us_ = app_.platform().micros();
         begin_group();
       } else if (g.touch() || l.headers.contains(g.start_x, g.start_y)) {
         drag_ = Drag::Scroll;
@@ -908,36 +968,8 @@ void ArrangementView::pointer(const Gesture& g) {
     case Gesture::Drag: {
       if (drag_ == Drag::Scroll) return scroll_by(l, -float(g.dy) / l.row_h, -float(g.dx) / l.bar_w);
       if (drag_ != Drag::Move && drag_ != Drag::Resize) return;
-      if (drag_track_ < 0 || drag_track_ >= int(app_.project().tracks.size())) return;
-      // Whole bars from where it was taken hold of.
-      const int bars = int(std::floor(float(g.x - g.start_x) / l.bar_w + 0.5f));
-      std::vector<Placement> arr = app_.project().tracks[size_t(drag_track_)].arrangement;
-      auto it = std::find_if(arr.begin(), arr.end(), [&](const Placement& p) { return p.start == drag_start_; });
-      if (it == arr.end()) return;
-      if (drag_ == Drag::Resize) {
-        Tick len = std::max(kBar, orig_length_ + bars * kBar);
-        for (const Placement& o : arr)
-          if (o.start > it->start) len = std::min(len, o.start - it->start);
-        if (len == it->length) return;
-        const Tick old = it->length;
-        it->length = len;
-        h.set_arrangement(drag_track_, arr);
-        grow_loop(h, app_.project(), *it, old);
-        follow_cursor();
-        app_.invalidate(content);
-        return;
-      } else {
-        const Tick start = std::max<Tick>(0, orig_start_ + bars * kBar);
-        if (start == it->start) return;
-        for (const Placement& o : arr)
-          if (&o != &*it && start < o.start + o.length && o.start < start + it->length) return;  // no room
-        cursor_bar_ += int((start - it->start) / kBar);
-        it->start = drag_start_ = start;
-      }
-      h.set_arrangement(drag_track_, arr);
-      follow_cursor();
-      app_.invalidate(content);
-      return;
+      drag_x_ = g.x;
+      return drag_to(l, g.x);
     }
     case Gesture::DragEnd:
     case Gesture::Cancel:

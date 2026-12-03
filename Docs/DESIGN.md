@@ -931,7 +931,8 @@ four hints at 640x480).
   only: renders and stems use an engine of their own and stay as mixed.
 - **Battery** (main menu, Settings: Off or Percent; kept in `settings.txt` as `battery=on`): the
   charge in the top bar, just left of the transport: "73%" in grey, in ink with a lightning bolt before it while charging,
-  orange at 15% and under. It's off to start with, and the row is there only where the platform
+  orange at 15% and under, and hidden while REC shows (at 640 x 480 the two together left no room
+  for the track name). It's off to start with, and the row is there only where the platform
   reports a battery (`Platform::power_info`), so a desktop or the browser never offers it.
   Percent only: a time left would need an estimate from a drain that swings with the song, and a
   wrong one is worse than none. Charging is a drawn bolt (the fonts are ASCII), not "CHG", which crowded the track name on a
