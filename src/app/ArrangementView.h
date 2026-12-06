@@ -35,7 +35,7 @@ class ArrangementView {
   void tick();  // per frame: playhead
   void draw(Canvas& c);
   std::vector<Hint> hints() const;
-  Tick cursor_song_position() const { return std::max(0, cursor_bar_) * kBar; }
+  Tick cursor_song_position() const;
   void copy();   // the clip under the cursor
   void paste();  // an independent copy at the cursor, on any track (Y makes a linked one)
   void open_main_menu();  // see App::kMainMenuTitle; call App::open_main_menu()
@@ -54,7 +54,7 @@ class ArrangementView {
   int bars_per_cell() const { return bars_per_cell_; }
 
  private:
-  static constexpr Tick kBar = 4 * kTicksPerQuarter;
+  Tick bar_ticks() const;  // the song's bar, in ticks
   struct Layout {
     Rect ruler, headers, grid;
     int row_h, bar_w;  // pixels

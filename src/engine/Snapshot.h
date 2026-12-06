@@ -111,6 +111,7 @@ struct Snapshot {
   uint64_t revision = 0;  // the EditHistory revision it was built from
   float tempo = 120;
   float bar_beats = 4;  // a bar's length in beats (the delay's longest time)
+  Tick bar_ticks = 4 * kTicksPerQuarter;  // the same in ticks (swing starts its pairs at each bar)
   Tick swing_unit = kTicksPerQuarter / 4;  // the swing grid's step
   bool midi_clock_out = false;  // 24 clocks a beat, with start and stop, while playing
   bool loop = false;

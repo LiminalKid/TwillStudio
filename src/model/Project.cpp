@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace twill {
 
@@ -108,7 +109,10 @@ const char* const kSyncNames[] = {"4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/
 int sync_index(float rate) { return std::max(0, std::min(6, int(rate * 6 + 0.5f))); }
 }  // namespace
 
-float lfo_sync_beats(float rate) { return kSyncBeats[sync_index(rate)]; }
+float lfo_sync_beats(float rate, float bar_beats) {
+  const int i = sync_index(rate);
+  return i <= 2 ? kSyncBeats[i] / 4 * bar_beats : kSyncBeats[i];  // the bars are the song's
+}
 
 std::string lfo_rate_text(const Modulator& m) {
   if (m.sync) return kSyncNames[sync_index(m.rate)];
@@ -621,16 +625,31 @@ double snap_tick(double x) {
 
 Tick swing_unit(SwingGrid g) { return g == SwingGrid::Eighths ? kTicksPerQuarter / 2 : kTicksPerQuarter / 4; }
 
-double swing_tick(double t, int swing, Tick unit) {
+namespace {
+// The start of the pair of steps `t` falls in, counted from its bar's start; false for a bar's odd
+// last step (in 7/8 or 7/16), which plays straight.
+bool swing_pair(double t, Tick unit, Tick bar, double& base) {
+  const double pair = 2.0 * unit;
+  const double origin = bar > 0 ? std::floor(t / bar) * bar : 0.0;
+  base = origin + std::floor((t - origin) / pair) * pair;
+  return bar <= 0 || base + pair <= origin + bar;
+}
+}  // namespace
+
+double swing_tick(double t, int swing, Tick unit, Tick bar) {
   if (swing <= kSwingStraight || unit <= 0) return t;
-  const double pair = 2.0 * unit, base = std::floor(t / pair) * pair, r = t - base;
+  double base;
+  if (!swing_pair(t, unit, bar, base)) return t;
+  const double pair = 2.0 * unit, r = t - base;
   const double mid = pair * swing / 100.0;  // where the off-beat step plays
   return snap_tick(base + (r < unit ? r * mid / unit : mid + (r - unit) * (pair - mid) / unit));
 }
 
-double unswing_tick(double t, int swing, Tick unit) {
+double unswing_tick(double t, int swing, Tick unit, Tick bar) {
   if (swing <= kSwingStraight || unit <= 0) return t;
-  const double pair = 2.0 * unit, base = std::floor(t / pair) * pair, r = t - base;
+  double base;
+  if (!swing_pair(t, unit, bar, base)) return t;
+  const double pair = 2.0 * unit, r = t - base;
   const double mid = pair * swing / 100.0;
   return snap_tick(base + (r < mid ? r * unit / mid : unit + (r - mid) * unit / (pair - mid)));
 }
@@ -685,6 +704,14 @@ Clip& Project::add_clip(int track, Tick length) {
   c.length = length;
   clips.push_back(c);
   return clips.back();
+}
+
+void Project::set_time_signature(int num, int den) {
+  time_sig_num = std::max(1, std::min(kTimeSigNumMax, num));
+  int best = 4;
+  for (int d : kTimeSigDens)
+    if (std::abs(d - den) < std::abs(best - den)) best = d;
+  time_sig_den = best;
 }
 
 Tick Project::song_end() const {

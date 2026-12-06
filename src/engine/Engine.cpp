@@ -728,8 +728,8 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
   if (swing > kSwingStraight) {
     const bool loop = snap_->loop && snap_->loop_end > snap_->loop_start;
     auto fixed = [&](double x) { return loop && (x == double(snap_->loop_start) || x == double(snap_->loop_end)); };
-    if (!fixed(t0)) t0 = unswing_tick(t0, swing, unit);
-    if (!fixed(t1)) t1 = unswing_tick(t1, swing, unit);
+    if (!fixed(t0)) t0 = unswing_tick(t0, swing, unit, snap_->bar_ticks);
+    if (!fixed(t1)) t1 = unswing_tick(t1, swing, unit, snap_->bar_ticks);
     if (t1 <= t0) return;
   }
   for (const SnapPlacement& pl : t.placements) {
@@ -755,7 +755,8 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
         }
         const double at = origin + it->start;
         Note n = *it;
-        n.length = Tick(std::lround(swing_tick(at + it->length, swing, unit) - swing_tick(at, swing, unit)));
+        const Tick bar = snap_->bar_ticks;
+        n.length = Tick(std::lround(swing_tick(at + it->length, swing, unit, bar) - swing_tick(at, swing, unit, bar)));
         start_note(ti, n, tps);
       }
     }
@@ -897,7 +898,7 @@ float lfo_value(LfoShape shape, float ph, float random) {
 }  // namespace
 
 float Engine::lfo_hz_now(const Modulator& m) const {
-  return m.sync ? float(tempo() / 60.0 / lfo_sync_beats(m.rate)) : lfo_hz(m.rate);
+  return m.sync ? float(tempo() / 60.0 / lfo_sync_beats(m.rate, snap_->bar_beats)) : lfo_hz(m.rate);
 }
 
 void Engine::update_track_lfos(bool playing) {
@@ -909,7 +910,7 @@ void Engine::update_track_lfos(bool playing) {
       float& ph = track_lfo_phase_[ti][i];
       const float before = ph;
       if (m.sync && playing) {  // where the song is in the cycle: lines up with the bars
-        const double cycle = lfo_sync_beats(m.rate) * kTicksPerQuarter;
+        const double cycle = lfo_sync_beats(m.rate, snap_->bar_beats) * kTicksPerQuarter;
         ph = float(tick_ / cycle - std::floor(tick_ / cycle));
       } else {
         ph += lfo_hz_now(m) * kSubBlock / float(kSampleRate);
@@ -1138,9 +1139,56 @@ void Engine::worker_main(void (*set_priority)(bool), const std::atomic<bool>* fo
       wake_.wait(lock, [this] { return quit_workers_.load() || in_callback_.load(); });
       continue;
     }
+#if TWILL_PLUGINS
+    if (plugin_task_state_.load(std::memory_order_acquire) == 1) {
+      int posted = 1;
+      if (plugin_task_state_.compare_exchange_strong(posted, 2, std::memory_order_acq_rel)) {
+        run_plugin_task();
+        plugin_task_state_.store(3, std::memory_order_release);
+      }
+    }
+#endif
     claim_jobs();
-    cpu_relax();
+    // Nothing left to take: spin a little for the next grid block's voices (they come microseconds
+    // apart while a callback renders), then sleep until there is work. A helper never holds its core
+    // while the audio thread does something else (a plugin, the effects): other threads, such as a
+    // plugin's own, need it. On a kernel without real-time throttling they would otherwise get only
+    // its small reserve for ordinary threads, waiting most of a second for it.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(kHelperSpinUs);
+    bool work = false;
+    while (in_callback_.load(std::memory_order_acquire) && !quit_workers_.load(std::memory_order_relaxed)) {
+      if ((work = work_waiting())) break;
+      if (std::chrono::steady_clock::now() >= until) break;
+      cpu_relax();
+    }
+    if (work || !in_callback_.load(std::memory_order_acquire)) continue;
+    sleepers_.fetch_add(1, std::memory_order_seq_cst);
+    {
+      std::unique_lock<std::mutex> lock(wake_mutex_);
+      wake_.wait(lock, [this] { return quit_workers_.load() || work_waiting(); });
+    }
+    sleepers_.fetch_sub(1, std::memory_order_seq_cst);
   }
+}
+
+// A job of the current grid block not yet taken, or the plugins' block.
+bool Engine::work_waiting() const {
+  const uint64_t s = job_state_.load(std::memory_order_seq_cst);
+  if ((uint32_t(s >> 16) & 0xffff) > (uint32_t(s) & 0xffff)) return true;
+#if TWILL_PLUGINS
+  if (plugin_task_state_.load(std::memory_order_seq_cst) == 1) return true;
+#endif
+  return false;
+}
+
+// After posting work: wakes any helper asleep waiting for it. (A helper counts itself in sleepers_
+// before it checks for work under the lock, and this reads sleepers_ after the work is posted, so
+// one of the two always sees the other.)
+void Engine::wake_sleepers() {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (sleepers_.load(std::memory_order_seq_cst) == 0) return;
+  { std::lock_guard<std::mutex> lock(wake_mutex_); }
+  wake_.notify_all();
 }
 
 // Takes the current grid block's voices until none are left, rendering each.
@@ -1165,6 +1213,7 @@ void Engine::render_jobs() {
   job_done_.store(0, std::memory_order_relaxed);
   const uint64_t block = (job_state_.load(std::memory_order_relaxed) >> 32) + 1;
   job_state_.store(block << 32 | uint64_t(n_jobs_) << 16, std::memory_order_release);
+  wake_sleepers();
   claim_jobs();
   // Waiting for helpers still rendering. If one isn't done after a while it may have been taken off
   // its core (by a thread of higher priority, or this one on the same core): sleep a little, so it
@@ -1509,6 +1558,7 @@ void Engine::plugins_all_off() {
 // its pending block and its output with it; one that went is no longer played (the app lets go of
 // its notes once nothing plays it: PluginInstance::released).
 void Engine::sync_plugins() {
+  finish_plugin_task();  // nothing plays an instance while the tracks change
   PluginTrack was[kMaxTracks];
   for (int ti = 0; ti < kMaxTracks; ++ti) was[ti] = plugin_[ti];
   for (int ti = 0; ti < kMaxTracks; ++ti) {
@@ -1534,11 +1584,60 @@ void Engine::sync_plugins() {
 }
 
 void Engine::run_plugins() {
-  for (PluginTrack& pt : plugin_) {
-    if (!pt.inst) continue;
-    pt.inst->process(pt.events, pt.count, pt.out[0], pt.out[1], kPluginBlock);
-    pt.count = 0;
+  if (workers_.empty()) {
+    for (PluginTrack& pt : plugin_) {
+      if (!pt.inst) continue;
+      pt.inst->process(pt.events, pt.count, pt.out[0], pt.out[1], kPluginBlock);
+      pt.count = 0;
+    }
+    return;
   }
+  // With helpers: what a helper played of the block before last sounds over the next one, and the
+  // block just gathered goes to a helper now, to play alongside the voices. Plugins can take long
+  // (and may wait on their own threads); the audio thread renders voices meanwhile instead of
+  // waiting. If no helper takes it by the next plugin block, the audio thread plays it then.
+  finish_plugin_task();
+  bool any = false;
+  for (int ti = 0; ti < kMaxTracks; ++ti) {
+    PluginTrack& pt = plugin_[ti];
+    PluginTask& tk = plugin_task_[ti];
+    if (pt.inst && tk.inst == pt.inst) {
+      std::copy(tk.out[0], tk.out[0] + kPluginBlock, pt.out[0]);
+      std::copy(tk.out[1], tk.out[1] + kPluginBlock, pt.out[1]);
+    } else {
+      std::fill(pt.out[0], pt.out[0] + kPluginBlock, 0.0f);
+      std::fill(pt.out[1], pt.out[1] + kPluginBlock, 0.0f);
+    }
+    tk.inst = pt.inst;
+    tk.count = pt.count;
+    std::copy(pt.events, pt.events + pt.count, tk.events);
+    pt.count = 0;
+    any = any || pt.inst;
+  }
+  if (!any) return;
+  plugin_task_state_.store(1, std::memory_order_seq_cst);
+  wake_sleepers();
+}
+
+void Engine::run_plugin_task() {
+  for (PluginTask& tk : plugin_task_)
+    if (tk.inst) tk.inst->process(tk.events, tk.count, tk.out[0], tk.out[1], kPluginBlock);
+}
+
+void Engine::finish_plugin_task() {
+  const int state = plugin_task_state_.load(std::memory_order_acquire);
+  if (state == 0) return;
+  int posted = 1;
+  if (state == 1 && plugin_task_state_.compare_exchange_strong(posted, 2, std::memory_order_acq_rel)) {
+    run_plugin_task();
+  } else {
+    // A helper is playing it: as render_jobs waits for a voice.
+    for (int spins = 0; plugin_task_state_.load(std::memory_order_acquire) != 3; ++spins) {
+      if (spins < 4000) cpu_relax();
+      else std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+  }
+  plugin_task_state_.store(0, std::memory_order_release);
 }
 #endif
 

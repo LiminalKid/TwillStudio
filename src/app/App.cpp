@@ -875,7 +875,7 @@ void App::new_project() {
 
 std::vector<float> App::render_offline(const Project& song, bool master) {
   // Offline, on a separate engine: the whole song once, plus a few seconds for tails.
-  const Tick end = std::max<Tick>(4 * kTicksPerQuarter, project_.song_end());
+  const Tick end = std::max<Tick>(song.bar_ticks(), song.song_end());
   Project p = song;
   p.loop = false;
   // Its presets loaded first: the render doesn't wait for the background.
@@ -1566,9 +1566,8 @@ void App::play_from(Tick position) {
     project_.loop_start = pl->start;
     project_.loop_end = pl->start + pl->length;
   } else {
-    const Tick bar = 4 * kTicksPerQuarter;
     project_.loop_start = 0;
-    project_.loop_end = std::max(bar, (project_.song_end() + bar - 1) / bar * bar);
+    project_.loop_end = std::max(project_.bar_ticks(), project_.round_up_to_bar(project_.song_end()));
   }
   project_.loop = true;
   if (position < project_.loop_start || position >= project_.loop_end) position = project_.loop_start;
@@ -1980,8 +1979,8 @@ void App::draw_top_bar(Canvas& c) {
   // playing, a square when stopped; while notes are cut off for want of voices, "VOICES FULL".
   char pos_text[16], tempo_text[32];
   const Tick pos = engine_->position();
-  const Tick bar = 4 * kTicksPerQuarter;
-  std::snprintf(pos_text, sizeof pos_text, "%d.%d", pos / bar + 1, pos % bar / kTicksPerQuarter + 1);
+  const Tick bar = project_.bar_ticks();
+  std::snprintf(pos_text, sizeof pos_text, "%d.%d", pos / bar + 1, pos % bar / project_.beat_ticks() + 1);
   if (tempo_override_ > 0)  // following a MIDI clock: the master's tempo
     std::snprintf(tempo_text, sizeof tempo_text, "EXT %.1f BPM", clock_in_.bpm());
   else

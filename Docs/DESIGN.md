@@ -144,6 +144,18 @@ easier, not harder). A DAW plugin build is not planned.
   tempo change, locate or loop) rather than summed block by block.
 - **Grooves** shift note start times at playback by a per-grid-position amount, so the stored notes stay
   on the grid and the feel can be swapped.
+- **Time signature** (after 0.9.5): one per song, 1 to 16 beats of a whole, half, quarter, eighth or
+  sixteenth note (Main menu, under Tempo: Left/Right steps through them all in order, 1/1, 1/2, 1/4,
+  1/8, 1/16, 2/1 ... 16/16; R + Left/Right a top number at a time). One row, with R still meaning
+  bigger steps: a second row for the bottom number, or R meaning "bottom number" here alone, read as
+  confusing. A
+  beat is the bottom note and a bar that many of them; everything counted in bars follows it: the
+  piano roll's grid, ruler and positions, the arrangement's bars, new clips, clip loop lengths (a
+  beat at a time), the song loop and render length, the delay's and synced LFOs' "bar". Swing pairs
+  its steps from each bar's start, so a bar's first beat never moves and an odd bar (7/8 on eighths)
+  plays its last step straight. Changing it keeps every note where it is in time; only the bar lines
+  move. All bar arithmetic goes through `Project::bar_ticks()`, `bar_at()` and `bar_start()`, which
+  is where meter changes within a song would go.
 
 ### Rendering on several cores (after 0.9.1)
 
@@ -163,7 +175,23 @@ desktops or in the browser.
 - **Sharing out.** One atomic holds the block's number, its job count and the next job; a thread takes
   a job by advancing it, which only succeeds while the block is current, so a late helper can't take
   or lose one of the next block's. The audio thread takes jobs too, so a helper slow to wake costs
-  nothing. Helpers wait for work by spinning only while a callback runs, and sleep between callbacks.
+  nothing. Helpers sleep between callbacks. During one, a helper with nothing to take spins 200 µs for
+  the next grid block's voices, then sleeps until the audio thread posts more (after 0.9.5). 50 µs
+  made the worst blocks 10-20 points worse on the Brick Pro (sndstation, ondemand governor): helpers
+  fell asleep between grid blocks and woke late; 200 µs matched the old spinning there. Until then
+  they spun through the whole callback, holding every core at real-time priority even while the audio
+  thread played a plugin. On sndstation (PREEMPT_RT, real-time throttling off) that left ordinary
+  threads, such as a plugin's streaming or message thread, only the kernel's small reserve (50 ms a
+  second, served late): a plugin whose audio thread waited on a lock one of them held stalled about
+  950 ms. Measured with a stand-in plugin (branch `sched-experiments`, `twill_sched_bench`) on the
+  RG28XX and the Brick Pro: the same headroom as before without plugins, a quarter of the CPU on a light
+  song, and waits of a few ms instead of ~950.
+- **Plugins play on a helper** (sndstation, after 0.9.5). With helpers running, each plugin block a
+  helper plays the plugins while the audio thread renders the voices, instead of the audio thread
+  playing them first. A plugin track then sounds one plugin block later (4 ms after the other
+  instruments, not 2; the same notes and sound, tested). If no helper takes the block in time, the
+  audio thread plays it itself. The CLAP host takes whichever thread plays a plugin as its audio
+  thread. Measured (heavy song plus a stand-in plugin): 30% average load instead of 40%.
 - **Priority.** Helpers are real-time just below the audio thread (69 to its 70; on sndstation one
   below the unit's setting), and not real-time while it isn't (`Platform::audio_real_time`), checked
   as they go. Above or equal to it, a helper spinning for work could keep the audio thread off its core:

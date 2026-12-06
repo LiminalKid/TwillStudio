@@ -28,7 +28,8 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
   s->revision = revision;
   s->tempo = p.tempo;
   s->swing_unit = swing_unit(p.swing_grid);
-  s->bar_beats = float(p.time_sig_num) * 4.0f / float(std::max(1, p.time_sig_den));
+  s->bar_beats = float(p.bar_ticks()) / float(kTicksPerQuarter);
+  s->bar_ticks = p.bar_ticks();
   s->midi_clock_out = p.midi_clock == MidiClock::Send;
   s->loop = p.loop && p.loop_end > p.loop_start;
   s->loop_start = p.loop_start;

@@ -313,8 +313,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       proj_version = version;
       p.name = r.str();
       p.tempo = r.f32();
-      p.time_sig_num = r.u8();
-      p.time_sig_den = r.u8();
+      {
+        // A file from elsewhere can say anything; bars must stay a whole number of ticks.
+        const int num = r.u8(), den = r.u8();
+        p.set_time_signature(num, den);
+      }
       p.loop = r.u8() != 0;
       p.loop_start = r.i32();
       p.loop_end = r.i32();

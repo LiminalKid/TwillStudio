@@ -36,7 +36,8 @@ class Engine {
   static constexpr int kOutputDelay = Effects::kLimiterDelay;
 #if TWILL_PLUGINS
   // Plugin tracks: their notes are gathered over this long, timed within it, and each plugin plays
-  // the whole of it at once at its end, so it sounds this much after the other instruments (2 ms).
+  // the whole of it at once at its end, so it sounds this much after the other instruments (2 ms;
+  // with helpers twice that, as a helper plays it while the next block is gathered).
   static constexpr int kPluginBlock = 8 * kSubBlock;
 #endif
 
@@ -52,8 +53,9 @@ class Engine {
   // Helper threads that render voices alongside the audio thread, a grid block at a time (none by
   // default). Each sets its own priority with set_priority(real_time): real-time while `follow`
   // says the audio thread is (always, without `follow`), not when it isn't, so a helper can never
-  // hold the audio thread off. They sleep between callbacks; while one runs they wait for work. The
-  // sound is the same, sample for sample, with any number of them. Not in the web build.
+  // hold the audio thread off. They sleep between callbacks, and during one once there has been
+  // nothing to take for a moment. The sound is the same, sample for sample, with any number of them.
+  // Not in the web build.
   void start_workers(int count, void (*set_priority)(bool real_time) = nullptr,
                      const std::atomic<bool>* follow = nullptr);
   int workers() const { return int(workers_.size()); }
@@ -212,6 +214,11 @@ class Engine {
   void render_jobs();
   void claim_jobs();
   void worker_main(void (*set_priority)(bool), const std::atomic<bool>* follow);
+  // A helper with nothing to take spins this long for more, then sleeps until there is some.
+  static constexpr int kHelperSpinUs = 200;
+  bool work_waiting() const;
+  void wake_sleepers();
+  alignas(64) std::atomic<int> sleepers_{0};  // helpers asleep waiting for work during a callback
   std::vector<std::thread> workers_;
   std::atomic<int> job_n_{0};  // (atomic only because a late thread may read them as they change)
   std::atomic<bool> job_grid_start_{false}, job_grid_end_{false};
@@ -330,6 +337,18 @@ class Engine {
   void plugins_all_off();
   void sync_plugins();  // after a new snapshot: each track's instance, its state following it
   void run_plugins();   // at a plugin block's start: the last one played
+  // With helpers, the plugins play a block on one of them while the next is gathered and the voices
+  // render, and it sounds a block later (2 ms more): `plugin_task_` holds what is posted to it.
+  struct PluginTask {
+    PluginInstance* inst = nullptr;
+    PluginEvent events[256];
+    int count = 0;
+    float out[2][kPluginBlock] = {};
+  };
+  PluginTask plugin_task_[kMaxTracks];
+  alignas(64) std::atomic<int> plugin_task_state_{0};  // 0 none, 1 posted, 2 taken, 3 done
+  void run_plugin_task();
+  void finish_plugin_task();  // waits for it, or plays it here if no helper took it
 #endif
   double next_midi_clock_ = 0;  // the sample of the next MIDI clock while playing
   int16_t cc_sent_[kMaxTracks][2] = {};       // the last value sent; -1: none since play

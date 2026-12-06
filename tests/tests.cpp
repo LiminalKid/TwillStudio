@@ -287,6 +287,70 @@ void test_swing_ticks() {
   CHECK(std::fabs(twill::swing_tick(2 * u, 66, u) - twill::swing_tick(u, 66, u) - 163.2) < 1e-9);
 }
 
+// Time signatures: a bar is the top number of beats of the bottom note; anything else is kept to
+// what Twill plays; the file keeps it; undo takes it back.
+void test_time_signature() {
+  twill::Project p = make_project();
+  CHECK(p.bar_ticks() == 4 * Q && p.beat_ticks() == Q);
+  p.set_time_signature(7, 8);
+  CHECK(p.time_sig_num == 7 && p.time_sig_den == 8);
+  CHECK(p.beat_ticks() == Q / 2 && p.bar_ticks() == 7 * Q / 2);
+  CHECK(p.bar_at(7 * Q / 2) == 1 && p.bar_at(7 * Q / 2 - 1) == 0 && p.bar_start(2) == 7 * Q);
+  CHECK(p.round_up_to_bar(1) == 7 * Q / 2 && p.round_up_to_bar(0) == 0);
+  p.set_time_signature(0, 4);
+  CHECK(p.time_sig_num == 1);
+  p.set_time_signature(40, 16);
+  CHECK(p.time_sig_num == twill::kTimeSigNumMax && p.time_sig_den == 16);
+  p.set_time_signature(5, 5);
+  CHECK(p.time_sig_den == 4);
+  p.set_time_signature(5, 7);
+  CHECK(p.time_sig_den == 8);
+  p.set_time_signature(2, 1);
+  CHECK(p.time_sig_den == 1 && p.bar_ticks() == 8 * Q);
+
+  twill::Project song = make_project();
+  song.set_time_signature(7, 8);
+  std::vector<uint8_t> bytes = twill::save_project(song);
+  twill::Project back;
+  std::string err;
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.time_sig_num == 7 && back.time_sig_den == 8);
+  // A file saying 0/3 (from elsewhere): a whole number of ticks to a bar all the same.
+  twill::Project odd = make_project();
+  odd.time_sig_num = 0;
+  odd.time_sig_den = 3;
+  bytes = twill::save_project(odd);
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.time_sig_num == 1 && back.time_sig_den == 4);
+
+  twill::Project q = make_project();
+  twill::EditHistory h(q);
+  h.set_time_signature(5, 4);
+  h.set_time_signature(6, 4);  // one step, as the tempo's are
+  CHECK(q.time_sig_num == 6);
+  h.undo();
+  CHECK(q.time_sig_num == 4 && q.time_sig_den == 4);
+  h.redo();
+  CHECK(q.time_sig_num == 6);
+
+  // Synced LFOs: a bar is the song's.
+  CHECK(twill::lfo_sync_beats(2.0f / 6, 3.5f) == 3.5f && twill::lfo_sync_beats(0, 3.5f) == 14.0f);
+  CHECK(twill::lfo_sync_beats(4.0f / 6, 3.5f) == 1.0f);  // 1/4 stays a quarter
+}
+
+// Swing in odd bars: its pairs start at each bar, so every bar's first beat stays put, and a bar's
+// odd last step plays straight. In 4/4 nothing changes.
+void test_swing_odd_bars() {
+  const twill::Tick e = Q / 2, bar = 7 * e;  // 7/8, swung on eighths
+  CHECK(twill::swing_tick(bar, 66, e, bar) == bar);
+  CHECK(twill::swing_tick(2 * bar, 66, e, bar) == 2 * bar);
+  CHECK(std::fabs(twill::swing_tick(e, 66, e, bar) - 2 * e * 0.66) < 1e-9);
+  CHECK(std::fabs(twill::swing_tick(bar + e, 66, e, bar) - (bar + 2 * e * 0.66)) < 1e-9);
+  CHECK(twill::swing_tick(6 * e + 100, 66, e, bar) == 6 * e + 100);  // the seventh eighth: straight
+  for (double t : {0.0, 100.0, 479.0, 480.0, 2900.0, 3359.0, 3360.0, 3500.0, 9999.5})
+    CHECK_MSG(std::fabs(twill::unswing_tick(twill::swing_tick(t, 66, e, bar), 66, e, bar) - t) < 1e-6, "at %.1f", t);
+  for (double t : {0.0, 100.0, 240.0, 1234.5, 3840.0, 5000.0})
+    CHECK(twill::swing_tick(t, 66, Q / 4, 4 * Q) == twill::swing_tick(t, 66, Q / 4));
+}
+
 // Swing in a loop: nothing is lost or played twice, even when the loop ends where a swung note
 // would play (it plays at the end, before the wrap) or starts in the middle of a pair of 16ths.
 void test_swing_in_loop() {
@@ -2543,6 +2607,57 @@ void test_ui_arrangement_new_clip_and_undo() {
   CHECK(ui.app.project().tracks[1].arrangement.size() == placed);
 }
 
+// In 7/8, the arrangement's bars are the song's: a new clip is a bar of 7/8, the cursor steps by
+// them, and the menu's Time signature sets it.
+void test_ui_time_signature() {
+  UiDriver ui;
+  ui.tap(twill::kMenu);
+  int row = -1;
+  const auto& fields = ui.app.inspector_fields();
+  for (size_t i = 0; i < fields.size(); ++i)
+    if (fields[i].label == "Time signature") row = int(i);
+  CHECK(row >= 0);
+  if (row < 0) return;
+  CHECK(fields[size_t(row)].value() == "4/4");
+  // Left/Right: every time signature in order; R: a top number at a time.
+  auto adjust = [&](int step, bool coarse) { fields[size_t(row)].adjust(step, coarse); return fields[size_t(row)].value(); };
+  CHECK(adjust(1, false) == "4/8");
+  CHECK(adjust(1, false) == "4/16");
+  CHECK(adjust(1, false) == "5/1");
+  CHECK(adjust(-1, false) == "4/16");
+  CHECK(adjust(-1, false) == "4/8");
+  CHECK(adjust(-1, false) == "4/4");
+  CHECK(adjust(1, true) == "5/4");
+  CHECK(adjust(-1, true) == "4/4");
+  for (int i = 0; i < 20; ++i) adjust(1, true);
+  CHECK(adjust(0, false) == "16/4");  // as far as it goes
+  for (int i = 0; i < 20; ++i) adjust(-1, true);
+  CHECK(adjust(0, false) == "1/4");
+  for (int i = 0; i < 10; ++i) adjust(-1, false);
+  CHECK(adjust(0, false) == "1/1");
+  for (int i = 0; i < 6; ++i) adjust(1, true);
+  CHECK(adjust(0, false) == "7/1");
+  adjust(1, false), adjust(1, false), adjust(1, false);
+  CHECK_MSG(fields[size_t(row)].value() == "7/8", "%s", fields[size_t(row)].value().c_str());
+  ui.tap(twill::kMenu);  // closed
+  const Tick bar = 7 * Q / 2;
+  CHECK(ui.app.project().bar_ticks() == bar);
+  ui.tap(twill::kDown);  // Snare: bar 1 is empty
+  ui.tap(twill::kA);
+  const auto& arr = ui.app.project().tracks[1].arrangement;
+  bool found = false;
+  for (const twill::Placement& pl : arr)
+    if (pl.start == 0) {
+      found = true;
+      CHECK(pl.length == bar);
+      const twill::Clip* c = ui.app.project().find_clip(pl.clip_id);
+      CHECK(c && c->length == bar);
+    }
+  CHECK(found);
+  ui.tap(twill::kRight);
+  CHECK(ui.app.arrangement().cursor_song_position() % bar == 0 && ui.app.arrangement().cursor_song_position() > 0);
+}
+
 // Left and Right step a clip at a time: on a four-bar clip the cursor goes straight past it, never
 // part way along it where nothing shows it moving.
 void test_ui_arrangement_steps_over_clips() {
@@ -3515,7 +3630,7 @@ void test_ui_settings_order() {
   ui.tap(twill::kMenu);
   std::string got;
   for (const twill::InspectorField& f : ui.app.inspector_fields()) got += (got.empty() ? "" : ", ") + f.label;
-  const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Music, Tempo, Swing, "
+  const std::string want = "Song, Name, New project, Load, Save, Render to WAV, Render stems, Music, Tempo, Time signature, Swing, "
                            "Swing on, Key, Scale, MIDI, Record from MIDI, MIDI clock, MIDI devices, Settings, Theme, New song "
                            "names, Output boost, Audio buffer, Help, Controls, About, Quit Twill";
   CHECK_MSG(got == want, "%s", got.c_str());
@@ -5658,6 +5773,25 @@ void test_plugin_track_plays() {
   CHECK(std::fabs(out[size_t(2 * (block + 10)) + 1] - 0.5f * 0.8f) < 1e-6f);
 }
 
+// With helpers, plugins play on one of them alongside the voices, and so sound one plugin block
+// later: the same notes, the same sound, kPluginBlock frames on.
+void test_plugin_on_a_helper() {
+  FakePlugin alone_fake, helped_fake;
+  twill::Engine alone(16), helped(16);
+  helped.start_workers(3);
+  const std::vector<float> a = render_plugin(plugin_project(), alone_fake, 1.0f, alone);
+  const std::vector<float> h = render_plugin(plugin_project(), helped_fake, 1.0f, helped);
+  CHECK_MSG(helped_fake.evs.size() == alone_fake.evs.size(), "%zu events vs %zu", helped_fake.evs.size(),
+            alone_fake.evs.size());
+  for (size_t i = 0; i < std::min(helped_fake.evs.size(), alone_fake.evs.size()); ++i)
+    CHECK(helped_fake.evs[i].at == alone_fake.evs[i].at && helped_fake.evs[i].pitch == alone_fake.evs[i].pitch);
+  const size_t shift = 2 * size_t(twill::Engine::kPluginBlock);
+  size_t diff = 0;
+  for (size_t i = 0; i + shift < h.size(); ++i) diff += h[i + shift] != a[i];
+  for (size_t i = 0; i < shift; ++i) diff += h[i] != 0.0f;
+  CHECK_MSG(diff == 0, "%zu samples differ from playing on the audio thread, a block later", diff);
+}
+
 // A note played live reaches it; Stop lets go of every note it holds.
 void test_plugin_live_and_stop() {
   FakePlugin fake;
@@ -5872,6 +6006,8 @@ int main(int argc, char** argv) {
       {"track_timing_in_loop", test_track_timing_in_loop},
       {"swing", test_swing},
       {"swing_ticks", test_swing_ticks},
+      {"time_signature", test_time_signature},
+      {"swing_odd_bars", test_swing_odd_bars},
       {"swing_in_loop", test_swing_in_loop},
       {"placement_loops_its_clip", test_placement_loops_its_clip},
       {"placement_offset", test_placement_offset},
@@ -5936,6 +6072,7 @@ int main(int argc, char** argv) {
       {"ui_note_panel_start_length_snap", test_ui_note_panel_start_length_snap},
       {"ui_rectangle_select_and_delete", test_ui_rectangle_select_and_delete},
       {"ui_arrangement_new_clip_and_undo", test_ui_arrangement_new_clip_and_undo},
+      {"ui_time_signature", test_ui_time_signature},
       {"ui_sound_view_kit", test_ui_sound_view_kit},
       {"ui_unused_samples_freed", test_ui_unused_samples_freed},
       {"ui_browser_up_a_folder", test_ui_browser_up_a_folder},
@@ -5987,6 +6124,7 @@ int main(int argc, char** argv) {
       {"ui_quitting", test_ui_quitting},
 #if TWILL_PLUGINS
       {"plugin_track_plays", test_plugin_track_plays},
+      {"plugin_on_a_helper", test_plugin_on_a_helper},
       {"plugin_live_and_stop", test_plugin_live_and_stop},
       {"plugin_file_round_trip", test_plugin_file_round_trip},
       {"plugin_moves_with_its_track", test_plugin_moves_with_its_track},
