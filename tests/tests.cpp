@@ -5531,6 +5531,65 @@ void test_ui_project_files() {
   CHECK(ui.platform.files.count("renders/Eemo stems/02 " + tracks[1].name + ".wav") == 0);
 }
 
+// Render to WAV and Render stems ask first, stop playback, show progress, and B cancels.
+void test_ui_render_dialogs() {
+  UiDriver ui;
+  ui.audio = true;
+  ui.platform.read_step_us = 1000;  // a render works for 25 ms a frame, so it takes many frames
+  ui.tap(twill::kStart);
+  CHECK(ui.app.engine().playing());
+  ui.tap(twill::kMenu);
+  CHECK(ui.go_to_row("Render to WAV"));
+  ui.tap(twill::kA);
+  // Asked first: nothing rendered, still playing.
+  CHECK(ui.app.render_dialog_open() && !ui.app.rendering());
+  CHECK(ui.app.engine().playing());
+  CHECK(ui.platform.files.count("renders/" + ui.app.project().name + ".wav") == 0);
+  // B backs out.
+  ui.tap(twill::kB);
+  CHECK(!ui.app.render_dialog_open() && ui.app.engine().playing());
+  CHECK(ui.app.inspector_open());  // B closed the dialog, not the menu
+  // A second time, A goes ahead: playback stops, the bar is up, and Start doesn't restart it.
+  ui.tap(twill::kA);
+  ui.tap(twill::kA);
+  CHECK(ui.app.rendering() && !ui.app.engine().playing());
+  // Some frames in, the bar has moved but the file isn't written; B cancels.
+  for (int i = 0; i < 5; ++i) ui.step(0);
+  CHECK(ui.app.rendering() && ui.app.render_percent() > 0 && ui.app.render_percent() < 100);
+  ui.tap(twill::kB);
+  CHECK(!ui.app.render_dialog_open());
+  CHECK(ui.app.message_text() == "Render cancelled");
+  CHECK(ui.platform.files.count("renders/" + ui.app.project().name + ".wav") == 0);
+  // Left to run: the file, the dialog gone, nothing playing.
+  ui.tap(twill::kA);
+  ui.tap(twill::kA);
+  CHECK(ui.app.rendering());
+  ui.tap(twill::kStart);  // the render has the buttons
+  CHECK(!ui.app.engine().playing());
+  for (int i = 0; i < 2000 && ui.app.render_dialog_open(); ++i) ui.step(0);
+  CHECK(!ui.app.render_dialog_open() && !ui.app.engine().playing());
+  CHECK(ui.platform.files.count("renders/" + ui.app.project().name + ".wav") == 1);
+  CHECK(ui.app.message_text().rfind("Saved renders/", 0) == 0);
+  // Stems: the same, and the progress reaches the end.
+  CHECK(ui.go_to_row("Render stems"));
+  ui.tap(twill::kA);
+  CHECK(ui.app.render_dialog_open() && !ui.app.rendering());
+  ui.tap(twill::kA);
+  CHECK(ui.app.rendering() && ui.app.render_percent() == 0);
+  int last = 0;
+  for (int i = 0; i < 2000 && ui.app.render_dialog_open(); ++i) {
+    ui.step(0);
+    CHECK(!ui.app.rendering() || ui.app.render_percent() >= last);  // never goes back
+    last = ui.app.rendering() ? ui.app.render_percent() : last;
+  }
+  CHECK(last > 50);
+  CHECK(!ui.app.render_dialog_open());
+  CHECK(ui.app.message_text().find(" stems to renders/") != std::string::npos);
+  int stems = 0;
+  for (const auto& f : ui.platform.files) stems += f.first.find(" stems/") != std::string::npos;
+  CHECK(stems > 0);
+}
+
 void test_ui_midi_record_and_clock() {
   UiDriver ui;
   ui.audio = true;
@@ -6116,6 +6175,7 @@ int main(int argc, char** argv) {
       {"ui_recorder_midi_hushed", test_ui_recorder_midi_hushed},
       {"ui_recorder_speakers", test_ui_recorder_speakers},
       {"ui_project_files", test_ui_project_files},
+      {"ui_render_dialogs", test_ui_render_dialogs},
       {"ui_midi_record_and_clock", test_ui_midi_record_and_clock},
       {"ui_follow_midi_clock", test_ui_follow_midi_clock},
       {"ui_autosave_and_reload", test_ui_autosave_and_reload},

@@ -179,14 +179,17 @@ class NullPlatform : public Platform {
   size_t sample_budget() const override { return budget; }
   int max_tracks() const override { return 8; }
   int max_voices() const override { return 16; }
-  uint64_t micros() const override { return now_us_; }
+  // For code that works against the clock within a frame (a render's time slice): each read of the
+  // clock moves it on by this much. Off by default, so a frame is a single instant.
+  uint64_t read_step_us = 0;
+  uint64_t micros() const override { return now_us_ += read_step_us; }
   void log(const char*, ...) override {}
 
  private:
   Size size_;
   float scale_;
   uint32_t held_ = 0;
-  uint64_t now_us_ = 1000000;
+  mutable uint64_t now_us_ = 1000000;
 };
 
 }  // namespace twill

@@ -27,6 +27,7 @@ namespace {
 constexpr float kTopBarH = 32, kHintBarH = 28, kTopText = 16, kHintText = 13;
 constexpr float kPanelW = 250, kPanelTitle = 18, kPanelText = 13, kPanelRowH = 24;
 constexpr uint64_t kAutosaveDelayUs = 3000000;  // save 3 s after the last edit
+constexpr uint64_t kRenderSliceUs = 25000;       // a render works this long a frame, so that the bar moves
 constexpr int kStrip = 32;                      // see App::draw
 }  // namespace
 
@@ -732,16 +733,8 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
 
 // Getting the music out: the song, or each track, as WAV files.
 void App::add_render_fields(std::vector<InspectorField>& fields) {
-  fields.push_back({"Render to WAV", [] { return std::string("press A"); }, nullptr, [this] {
-                      message("Rendering...");
-                      if (render_song_to_wav()) message("Saved renders/" + file_safe(project_.name) + ".wav");
-                    }});
-  fields.push_back({"Render stems", [] { return std::string("press A"); }, nullptr, [this] {
-                      message("Rendering stems...");
-                      const int n = render_stems();
-                      if (n > 0) message("Saved " + std::to_string(n) + " stems to renders/" + file_safe(project_.name) + " stems");
-                      else message("No tracks to render");
-                    }});
+  fields.push_back({"Render to WAV", [] { return std::string("press A"); }, nullptr, [this] { ask_render(false); }});
+  fields.push_back({"Render stems", [] { return std::string("press A"); }, nullptr, [this] { ask_render(true); }});
 }
 
 // MIDI: recording from a keyboard, the clock, and the devices connected.
@@ -873,7 +866,29 @@ void App::new_project() {
   replace_project(std::move(p));
 }
 
-std::vector<float> App::render_offline(const Project& song, bool master) {
+// One offline pass: its own engine (and plugins) rendering the song a slice at a time.
+struct App::OfflinePass {
+#if TWILL_PLUGINS
+  std::map<uint32_t, std::unique_ptr<PluginInstance>> plugins;  // before the engine, which points into them
+#endif
+  std::unique_ptr<Engine> engine;
+  std::vector<float> out;
+  int pos = 0, frames = 0;
+  bool done() const { return pos >= frames; }
+};
+
+// What the render dialogs are working on: the song, or each track's stem in turn.
+struct App::RenderJob {
+  bool stems = false;
+  Project song;               // as it was when the render started
+  std::vector<int> tracks;    // stems: the tracks that play in the mix
+  size_t next = 0;            // stems: the track being rendered
+  int written = 0;
+  bool ok = true;             // false once a file couldn't be written
+  std::unique_ptr<OfflinePass> pass;
+};
+
+std::unique_ptr<App::OfflinePass> App::begin_offline(const Project& song, bool master) {
   // Offline, on a separate engine: the whole song once, plus a few seconds for tails.
   const Tick end = std::max<Tick>(song.bar_ticks(), song.song_end());
   Project p = song;
@@ -883,10 +898,11 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
     if (t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Multi && !t.sampler.preset.empty())
       load_multisample(t.sampler.preset);
   finish_loading();
+  auto pass = std::make_unique<OfflinePass>();
 #if TWILL_PLUGINS
   // Plugins of its own: the live ones play on the audio thread. Each starts from the live one's
   // state now (else the song's), by slot.
-  std::map<uint32_t, std::unique_ptr<PluginInstance>> offline;
+  std::map<uint32_t, std::unique_ptr<PluginInstance>>& offline = pass->plugins;
   if (PluginHost* host = p_.plugins())
     for (const Track& t : p.tracks) {
       if (t.instrument != InstrumentType::Plugin || t.plugin.id.empty() || offline.count(t.plugin.slot)) continue;
@@ -903,7 +919,8 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
       offline[t.plugin.slot] = std::move(inst);
     }
 #endif
-  Engine e(std::max(16, p_.max_voices()));
+  pass->engine = std::make_unique<Engine>(std::max(16, p_.max_voices()));
+  Engine& e = *pass->engine;
   e.set_master_bypass(!master);
   e.submit(build_snapshot(p, p_.max_tracks(), 1, [this](const std::string& path) { return load_sample(path).get(); },
                                  [this](const std::string& path) { return load_multisample(path); }
@@ -917,51 +934,182 @@ std::vector<float> App::render_offline(const Project& song, bool master) {
   e.locate(0);
   e.play();
   const double seconds = end / double(kTicksPerQuarter) * 60.0 / p.tempo + 3.0;
-  const int frames = int(seconds * Engine::kSampleRate);
-  std::vector<float> out(size_t(frames) * 2);
-  for (int pos = 0; pos < frames; pos += 256) e.render(&out[size_t(pos) * 2], std::min(256, frames - pos));
-  return out;
+  pass->frames = int(seconds * Engine::kSampleRate);
+  pass->out.resize(size_t(pass->frames) * 2);
+  return pass;
 }
 
-int App::render_stems() {
+bool App::step_offline(OfflinePass& pass, uint64_t budget_us) {
+  const uint64_t t0 = p_.micros();
+  while (!pass.done()) {
+    const int n = std::min(256, pass.frames - pass.pos);
+    pass.engine->render(&pass.out[size_t(pass.pos) * 2], n);
+    pass.pos += n;
+    if (budget_us && p_.micros() - t0 >= budget_us) break;
+  }
+  return pass.done();
+}
+
+std::vector<float> App::render_offline(const Project& song, bool master) {
+  std::unique_ptr<OfflinePass> pass = begin_offline(song, master);
+  step_offline(*pass, 0);
+  return std::move(pass->out);
+}
+
+std::unique_ptr<App::RenderJob> App::make_render_job(bool stems) {
+  auto job = std::make_unique<RenderJob>();
+  job->stems = stems;
+  job->song = project_;
+  if (!stems) return job;
   const int n = std::min(int(project_.tracks.size()), p_.max_tracks());
   bool any_solo = false;
   for (int i = 0; i < n; ++i) any_solo |= project_.tracks[size_t(i)].solo;
-  const std::string folder = std::string(kRendersFolder) + "/" + file_safe(project_.name) + " stems";
-  int written = 0;
   for (int k = 0; k < n; ++k) {
     const Track& t = project_.tracks[size_t(k)];
     // Only what the mix plays: not muted (or left out by a solo), with clips, and making sound.
     if (t.mute || (any_solo && !t.solo) || t.arrangement.empty() || t.instrument == InstrumentType::MidiOut) continue;
-    Project p = project_;
-    for (int i = 0; i < int(p.tracks.size()); ++i) {
-      p.tracks[size_t(i)].solo = false;
-      p.tracks[size_t(i)].mute = i != k;
-    }
-    const std::vector<float> out = render_offline(p, false);
-    if (written == 0) p_.make_dir(folder.c_str());
-    char num[8];
-    std::snprintf(num, sizeof num, "%02d ", k + 1);
-    const std::string path = folder + "/" + num + file_safe(t.name) + ".wav";
-    if (!p_.write_file(path.c_str(), encode_wav_float(out.data(), int(out.size() / 2)))) {
-      message("Couldn't write " + path);
-      return written;
-    }
-    ++written;
+    job->tracks.push_back(k);
   }
-  return written;
+  return job;
+}
+
+bool App::step_render(RenderJob& job, uint64_t budget_us) {
+  if (!job.pass) {
+    if (job.stems && job.next >= job.tracks.size()) return true;
+    Project p = job.song;
+    if (job.stems) {
+      for (int i = 0; i < int(p.tracks.size()); ++i) {
+        p.tracks[size_t(i)].solo = false;
+        p.tracks[size_t(i)].mute = i != job.tracks[job.next];
+      }
+    }
+    job.pass = begin_offline(p, !job.stems);
+    return false;  // the first slice is for the next call: the setup took its time
+  }
+  if (!step_offline(*job.pass, budget_us)) return false;
+  // This pass is done: its file.
+  const std::vector<float>& out = job.pass->out;
+  const int frames = int(out.size() / 2);
+  if (!job.stems) {
+    p_.make_dir(kRendersFolder);
+    const std::string path = std::string(kRendersFolder) + "/" + file_safe(job.song.name) + ".wav";
+    if (!p_.write_file(path.c_str(), encode_wav16(out.data(), frames))) {
+      message("Couldn't write " + path);
+      job.ok = false;
+    } else {
+      ++job.written;
+    }
+    job.pass.reset();
+    return true;
+  }
+  const int k = job.tracks[job.next];
+  const std::string folder = std::string(kRendersFolder) + "/" + file_safe(job.song.name) + " stems";
+  if (job.written == 0) p_.make_dir(folder.c_str());
+  char num[8];
+  std::snprintf(num, sizeof num, "%02d ", k + 1);
+  const std::string path = folder + "/" + num + file_safe(job.song.tracks[size_t(k)].name) + ".wav";
+  const bool wrote = p_.write_file(path.c_str(), encode_wav_float(out.data(), frames));
+  job.pass.reset();  // (`out` is its)
+  if (!wrote) {
+    message("Couldn't write " + path);
+    job.ok = false;
+    return true;
+  }
+  ++job.written;
+  return ++job.next >= job.tracks.size();
+}
+
+int App::render_stems() {
+  std::unique_ptr<RenderJob> job = make_render_job(true);
+  while (!step_render(*job, 0)) {}
+  return job->written;
 }
 
 bool App::render_song_to_wav() {
-  const std::vector<float> out = render_offline(project_, true);
-  const int frames = int(out.size() / 2);
-  p_.make_dir(kRendersFolder);
-  const std::string path = std::string(kRendersFolder) + "/" + file_safe(project_.name) + ".wav";
-  if (!p_.write_file(path.c_str(), encode_wav16(out.data(), frames))) {
-    message("Couldn't write " + path);
-    return false;
+  std::unique_ptr<RenderJob> job = make_render_job(false);
+  while (!step_render(*job, 0)) {}
+  return job->ok;
+}
+
+// --- The render dialogs: asked first, then a progress bar -----------------------------------------
+
+void App::ask_render(bool stems) {
+  if (render_job_ || render_confirm_) return;
+  render_job_stems_ = stems;
+  if (stems && make_render_job(true)->tracks.empty()) {
+    message("No tracks to render");
+    return;
   }
-  return true;
+  render_confirm_ = true;
+  invalidate_all();
+}
+
+void App::handle_render_confirm() {
+  if (input_.pressed(kA)) {
+    render_confirm_ = false;
+    engine_->stop();  // the render has the CPU, and nothing should play over it
+    render_job_ = make_render_job(render_job_stems_);
+    render_shown_ = -1;
+    input_.consume_held();
+  } else if (input_.pressed(kB) || input_.pressed(kX)) {
+    render_confirm_ = false;
+    input_.consume_held();
+  } else {
+    return;
+  }
+  invalidate_all();
+}
+
+void App::handle_render() {
+  RenderJob& job = *render_job_;
+  if (input_.pressed(kB)) {
+    render_job_.reset();
+    message("Render cancelled");
+    input_.consume_held();
+    invalidate_all();
+    return;
+  }
+  // A slice a frame, so that the bar moves and B is heard.
+  const bool done = step_render(job, kRenderSliceUs);
+  if (done) {
+    const int written = job.written;
+    const bool stems = job.stems, ok = job.ok;
+    render_job_.reset();
+    if (!ok) {
+      // (the message says why)
+    } else if (!stems) {
+      message("Saved renders/" + file_safe(project_.name) + ".wav");
+    } else if (written > 0) {
+      message("Saved " + std::to_string(written) + " stems to renders/" + file_safe(project_.name) + " stems");
+    } else {
+      message("No tracks to render");
+    }
+    input_.consume_held();
+    invalidate_all();
+    return;
+  }
+  const int percent = render_percent();
+  if (percent != render_shown_) {
+    render_shown_ = percent;
+    invalidate(content_);
+  }
+}
+
+int App::render_percent() const {
+  if (!render_job_) return 0;
+  const RenderJob& job = *render_job_;
+  const double pass = job.pass && job.pass->frames ? double(job.pass->pos) / job.pass->frames : 0;
+  const double total = job.stems ? (double(job.next) + pass) / double(std::max<size_t>(1, job.tracks.size())) : pass;
+  return std::min(100, int(total * 100));
+}
+
+std::string App::render_status() const {
+  if (!render_job_) return "";
+  const RenderJob& job = *render_job_;
+  if (!job.stems) return "Mixing the song";
+  const size_t k = std::min(job.next, job.tracks.size() - 1);
+  return "Track " + std::to_string(k + 1) + " of " + std::to_string(job.tracks.size()) + ": " +
+         job.song.tracks[size_t(job.tracks[k])].name;
 }
 
 void App::handle_midi() {
@@ -1640,6 +1788,10 @@ bool App::frame(const InputState& state, Canvas& canvas) {
     else open_quit_menu();
   } else if (quit_menu_) {
     handle_quit_menu();
+  } else if (render_confirm_) {
+    handle_render_confirm();
+  } else if (render_job_) {
+    handle_render();
   }
 #if TWILL_PLUGINS
   else if (screen_.inst) {
@@ -1685,7 +1837,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   }
   handle_midi();
   // Playing music, or played on a MIDI keyboard in the last five minutes: no dimming or sleeping.
-  const bool awake = engine_->playing() || (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);
+  const bool awake = engine_->playing() || render_job_ || (last_midi_in_us_ && p_.micros() - last_midi_in_us_ < 300000000ull);
   if (awake != awake_) {
     awake_ = awake;
     p_.keep_awake(awake);
@@ -1931,6 +2083,7 @@ void App::draw(Canvas& c) {
         if (inspector_open()) draw_inspector(c);
         if (name_edit_) draw_name_edit(c);
         if (notice_open()) draw_notice(c);
+        if (render_confirm_ || render_job_) draw_render_dialog(c);
       }
       if (!strip.intersect(hint_bar_).empty()) draw_hint_bar(c);
     }
@@ -2084,7 +2237,11 @@ void App::draw_hint_bar(Canvas& c) {
   const float sp = u(0.4f);
 
   std::vector<Hint> hints;
-  if (notice_open()) {
+  if (render_confirm_) {
+    hints = {{"A", "render"}, {"B", "cancel"}};
+  } else if (render_job_) {
+    hints = {{"B", "cancel"}};
+  } else if (notice_open()) {
     hints = {{"A", "OK"}};
   } else if (input_.held(kSelect)) {
     // Most important first: the bar drops what doesn't fit (a 640-pixel screen shows about four).
@@ -2155,8 +2312,8 @@ int App::draw_panel_frame(Canvas& c, const char* title) {
   return rule_y + int(u(4));
 }
 
-void App::draw_notice(Canvas& c) {
-  // A card in the middle of the view: the title, a rule, the text wrapped to fit, and the key.
+Rect App::draw_card(Canvas& c, const std::string& title_text, const std::string& body, int extra_h) {
+  // A card in the middle of the view: the title, a rule, the text wrapped to fit, and `extra_h` of room below.
   const Font& tf = Font::get(FontFace::CondensedBold, u(kPanelTitle));
   const Font& f = Font::get(FontFace::Regular, u(kPanelText));
   const int w = std::min(content_.w - int(u(40)), int(u(420)));
@@ -2174,18 +2331,18 @@ void App::draw_notice(Canvas& c) {
     }
     word.clear();
   };
-  for (char ch : notice_text_) {
+  for (char ch : body) {
     if (ch == ' ') flush_word();
     else word += ch;
   }
   flush_word();
   if (!line.empty()) lines.push_back(line);
-  const int h = int(u(44)) + int(lines.size()) * line_h + pad;
+  const int h = int(u(44)) + int(lines.size()) * line_h + pad + extra_h;
   const Rect r{content_.x + (content_.w - w) / 2, content_.y + std::max(int(u(8)), (content_.h - h) / 2), w, h};
   c.fill(Rect{r.x + int(u(4)), r.y + int(u(4)), r.w, r.h}, theme_.text.with_alpha(40));
   c.fill(r, theme_.panel);
   c.stroke_rect(r, std::max(1, int(u(1))), theme_.text);
-  const std::string title = caps(notice_title_);
+  const std::string title = caps(title_text);
   c.text(tf, r.x + pad, r.y + int(u(26)), title.c_str(), theme_.text);
   c.fill(Rect{r.x + pad, r.y + int(u(34)), r.w - 2 * pad, std::max(1, int(u(1)))}, theme_.text);
   int y = r.y + int(u(44)) + int(u(kPanelText));
@@ -2193,6 +2350,26 @@ void App::draw_notice(Canvas& c) {
     c.text(f, r.x + pad, y, l.c_str(), theme_.text);
     y += line_h;
   }
+  return r;
+}
+
+void App::draw_notice(Canvas& c) { draw_card(c, notice_title_, notice_text_, 0); }
+
+void App::draw_render_dialog(Canvas& c) {
+  const bool stems = render_confirm_ ? render_job_stems_ : render_job_->stems;
+  if (render_confirm_) {
+    draw_card(c, stems ? "Render stems?" : "Render audio?", "Playback will be stopped.", 0);
+    return;
+  }
+  // The progress: what it's on, a bar, and the percentage.
+  const int bar_h = int(u(16)), gap = int(u(10));
+  const Rect r = draw_card(c, stems ? "Rendering stems" : "Rendering", render_status(), bar_h + gap);
+  const int pad = int(u(16));
+  const Rect bar{r.x + pad, r.bottom() - pad - bar_h, r.w - 2 * pad, bar_h};
+  const int line = std::max(1, int(u(1)));
+  c.stroke_rect(bar, line, theme_.text);
+  const int inner = bar.w - 2 * line;
+  c.fill(Rect{bar.x + line, bar.y + line, inner * render_percent() / 100, bar.h - 2 * line}, theme_.cursor);
 }
 
 void App::draw_inspector(Canvas& c) {
