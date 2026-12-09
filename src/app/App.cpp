@@ -375,8 +375,8 @@ void App::apply_pick(int track, const std::string& path, const Multisample& m) {
             " couldn't be read, so " + (missing == 1 ? "it is" : "they are") + " silent.";
   }
   if (one_voice)
-    text += std::string(text.empty() ? "" : " ") + "This track plays one note at a time (Voices: " + voices_label(t.voices) +
-            "). To play chords on it, raise Voices in the sound view.";
+    text += std::string(text.empty() ? "" : " ") + "This track plays one note at a time (Polyphony: " + voices_label(t.voices) +
+            "). To play chords on it, raise Polyphony in the sound view.";
   show_notice(m.name + " loaded", text);
 }
 
@@ -638,9 +638,11 @@ void App::open_controls() {
       {"ARRANGEMENT", ""},
       {"A", "new clip / select"},
       {"A + Left / Right", "clip length"},
-      {"B", "delete clip"},
-      {"B + Left / Right", "move clip"},
-      {"Y", "duplicate clip"},
+      {"B", "delete clip(s)"},
+      {"B + Left / Right", "move clip(s)"},
+      {"Y", "duplicate clip(s)"},
+      {"Y + D-pad", "select clips"},
+      {"Y held still", "select the clip"},
       {"X", "open clip / panel"},
       {"L1 or R1 + D-pad", "zoom / page"},
       {"PIANO ROLL", ""},
@@ -1741,10 +1743,12 @@ void App::sync_engine() {
                                  ));
 }
 
+// Not while the song plays: on the Brick Pro any use of the SD card puts static on the headphone
+// output, so edits made during playback are saved when it stops.
 void App::autosave(bool force) {
 #if TWILL_PLUGINS
   if (history_.revision() == saved_revision_ && !plugin_dirty_) return;
-  if (!force && p_.micros() - last_edit_us_ < kAutosaveDelayUs) return;
+  if (!force && (engine_->playing() || p_.micros() - last_edit_us_ < kAutosaveDelayUs)) return;
   capture_plugin_states();
   if (p_.write_file(kAutosaveName, save_project(project_))) {
     saved_revision_ = history_.revision();
@@ -1754,7 +1758,7 @@ void App::autosave(bool force) {
   }
 #else
   if (history_.revision() == saved_revision_) return;  // (~0 forces a save after a rename)
-  if (!force && p_.micros() - last_edit_us_ < kAutosaveDelayUs) return;
+  if (!force && (engine_->playing() || p_.micros() - last_edit_us_ < kAutosaveDelayUs)) return;
   if (p_.write_file(kAutosaveName, save_project(project_))) saved_revision_ = history_.revision();
   else p_.log("autosave failed");
 #endif

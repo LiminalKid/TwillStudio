@@ -5,7 +5,12 @@
 //   A held + L/R       on a clip: make it longer or shorter, by bars; on a header: change engine
 //   B                  delete the clip
 //   B held + L/R       move the clip along the track
-//   Y                  duplicate the clip (the copy plays the same clip: edit one, both change)
+//   Y                  duplicate the clip, or the selection (the copy plays the same clips: edit
+//                      one, both change); on release, so that Y held can select
+//   Y held still       select the clip under the cursor (half a second; the d-pad can go on from it)
+//   Y held + d-pad     select the clips starting in a rectangle of tracks and bars; then B
+//                      deletes them, B held + L/R moves them, Y duplicates them after themselves,
+//                      Select + Y copies them. Moving the cursor or A lets the selection go
 //   X                  on a clip: open it in the piano roll; on a header: track settings;
 //                      on an empty bar: project settings (tempo, key, scale; saving and loading)
 //   L/R held + d-pad   zoom (left/right), page through tracks (up/down)
@@ -36,8 +41,11 @@ class ArrangementView {
   void draw(Canvas& c);
   std::vector<Hint> hints() const;
   Tick cursor_song_position() const;
-  void copy();   // the clip under the cursor
-  void paste();  // an independent copy at the cursor, on any track (Y makes a linked one)
+  void copy();   // the selected clips, or the clip under the cursor
+  // Independent copies at the cursor (Y makes linked ones), keeping their places relative to each
+  // other: the first copied clip's track and bar go to the cursor. Clips in the way are replaced.
+  void paste();
+  int selected_count() const { return int(sel_.size()); }
   void open_main_menu();  // see App::kMainMenuTitle; call App::open_main_menu()
   void open_track_settings(int track, int select_row = 1);  // opens on Engine (row 1), under Name
 
@@ -67,6 +75,16 @@ class ArrangementView {
   void drag_to(const Layout& l, int x);  // the pointer's Move or Resize, to x
   void follow_cursor();  // the roll opens the clip under the cursor
   bool duplicate(int track, int pi);  // Y: a linked copy after the clip; false if there's no room
+  // The selection: clips by track and start, kept up to date as they're moved.
+  void select_rect(int t0, int t1, int b0, int b1);  // the clips starting in bars [b0, b1)
+  void clear_selection();
+  int selected_index(int track, Tick start) const;  // the placement, or -1
+  void selection_span(Tick& first, Tick& end) const;  // the earliest start, the latest end
+  void delete_selection();
+  bool move_selection(int step);  // by bars; false if there's no room
+  void duplicate_selection();     // linked, after the latest end, rounded up to a bar
+  // Removes the placements on `track` that overlap [start, end), except the selection's.
+  static void clear_room(std::vector<Placement>& arr, Tick start, Tick end);
   void remove(int track, int pi);
   // The pointer: the track (-1: none) and bar under a point; menus for a right-click or long press.
   int track_at(const Layout& l, int y) const;
@@ -86,6 +104,20 @@ class ArrangementView {
   uint32_t a_clip_ = 0;
   Tick a_loop_ = 0, a_length_ = 0, a_offset_ = 0;
   int last_playhead_x_ = -1;
+  std::vector<std::pair<int, Tick>> sel_;  // selected clips: track, start
+  // Y held: the d-pad selected; its release does nothing (A was held, for repeat, or the press
+  // wasn't seen here, as when it was Select + Y).
+  bool y_used_ = false, y_ignore_ = true;
+  int y_anchor_track_ = 0, y_anchor_bar_ = 0;
+  uint64_t y_down_us_ = 0;  // when Y went down: held still for kYSelectUs, it selects the clip under the cursor
+  static constexpr uint64_t kYSelectUs = 500000;
+  struct Copied {
+    int dt = 0;  // tracks below the first copied clip's
+    Tick ds = 0;  // after the first copied clip's start
+    Placement pl;
+    Clip clip;
+  };
+  std::vector<Copied> board_;  // what Select + Y copied here
   // While A or B moves a clip's end or the whole clip: the bar of its edge that's moving, kept in
   // view (ahead of the cursor, which stays on the clip's first bar). -1 otherwise.
   int edge_bar_ = -1;

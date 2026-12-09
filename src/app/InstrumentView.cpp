@@ -155,6 +155,19 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     save.rule_after = true;  // the sound's own settings start below
     out.push_back(save);
   }
+  // Polyphony (the track's voices) at the top of the sound's own settings, where it's found: a track
+  // keeps it when its engine changes, so a one-voice track stays one note at a time.
+  if (t.instrument == InstrumentType::Macro || t.instrument == InstrumentType::Sampler) {
+    Row voices;
+    voices.label = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? "Polyphony per drum"
+                                                                                                 : "Polyphony";
+    voices.value = [&app, track] { return voices_label(app.project().tracks[size_t(track)].voices); };
+    voices.adjust = [&app, track](int step, bool) {
+      const Track& tr = app.project().tracks[size_t(track)];
+      app.history().set_track_flags(track, tr.mute, tr.solo, tr.voices + step);
+    };
+    out.push_back(voices);
+  }
 
 #if TWILL_PLUGINS
   if (t.instrument == InstrumentType::Plugin) {
@@ -487,14 +500,6 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
     out.push_back(param_row(kParamResonance));
   }
   out.push_back(param_row(kParamDrive));
-  Row voices;
-  voices.label = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit ? "Voices per drum" : "Voices";
-  voices.value = [&app, track] { return voices_label(app.project().tracks[size_t(track)].voices); };
-  voices.adjust = [&app, track](int step, bool) {
-    const Track& tr = app.project().tracks[size_t(track)];
-    app.history().set_track_flags(track, tr.mute, tr.solo, tr.voices + step);
-  };
-  out.push_back(voices);
   out.push_back(timing);
   out.push_back(swing);
 

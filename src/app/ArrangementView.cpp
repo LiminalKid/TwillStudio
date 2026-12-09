@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <map>
 
 #include "app/Paper.h"
 #include "engine/PlaitsVoice.h"
@@ -57,43 +59,230 @@ int ArrangementView::placement_at(int track, int bar) const {
 }
 
 void ArrangementView::copy() {
-  const int track = app_.track();
-  const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
-  const Clip* c = pi >= 0 ? app_.project().find_clip(app_.project().tracks[size_t(track)].arrangement[size_t(pi)].clip_id)
-                          : nullptr;
-  if (!c) {
+  const Project& p = app_.project();
+  std::vector<std::pair<int, Tick>> items = sel_;
+  if (items.empty()) {
+    const int track = app_.track();
+    const int pi = cursor_bar_ >= 0 ? placement_at(track, cursor_bar_) : -1;
+    if (pi >= 0) items.push_back({track, p.tracks[size_t(track)].arrangement[size_t(pi)].start});
+  }
+  std::vector<Copied> board;
+  int t0 = 1 << 30;
+  Tick s0 = std::numeric_limits<Tick>::max();
+  for (const auto& it : items) {
+    const int i = selected_index(it.first, it.second);
+    if (i < 0) continue;
+    const Placement& pl = p.tracks[size_t(it.first)].arrangement[size_t(i)];
+    const Clip* c = p.find_clip(pl.clip_id);
+    if (!c) continue;
+    Copied cp;
+    cp.dt = it.first;  // made relative below
+    cp.ds = pl.start;
+    cp.pl = pl;
+    cp.clip = *c;
+    board.push_back(cp);
+    t0 = std::min(t0, it.first);
+    s0 = std::min(s0, pl.start);
+  }
+  if (board.empty()) {
     app_.message("Nothing to copy: put the cursor on a clip");
     return;
   }
-  app_.clip_clipboard() = *c;
-  app_.message("Copied the clip");
+  // The first clip's bar, so that pasting puts it on the cursor's bar.
+  s0 = s0 / bar_ticks() * bar_ticks();
+  for (Copied& cp : board) cp.dt -= t0, cp.ds -= s0;
+  board_ = std::move(board);
+  app_.clip_clipboard() = board_.front().clip;  // the clip menu's Paste looks here
+  app_.message(board_.size() == 1 ? "Copied the clip" : "Copied " + std::to_string(board_.size()) + " clips");
+}
+
+void ArrangementView::clear_room(std::vector<Placement>& arr, Tick start, Tick end) {
+  arr.erase(std::remove_if(arr.begin(), arr.end(),
+                           [&](const Placement& o) { return start < o.start + o.length && o.start < end; }),
+            arr.end());
 }
 
 void ArrangementView::paste() {
-  const Clip& board = app_.clip_clipboard();
-  if (board.id == 0) {
-    app_.message("Nothing to paste: copy a clip first (Select + Y)");
-    return;
-  }
-  const int track = app_.track();
   if (cursor_bar_ < 0) return;
+  const int track = app_.track();
   const Tick at = cursor_bar_ * bar_ticks();
-  for (const Placement& o : app_.project().tracks[size_t(track)].arrangement)
-    if (at < o.start + o.length && o.start < at + board.length) {
-      app_.message("No room here for the clip");
+  if (board_.empty()) {
+    const Clip& board = app_.clip_clipboard();
+    if (board.id == 0) {
+      app_.message("Nothing to paste: copy a clip first (Select + Y)");
       return;
     }
+    Copied cp;
+    cp.pl = Placement{0, board.id, 0, board.length};
+    cp.clip = board;
+    board_.push_back(cp);
+  }
   EditHistory& h = app_.history();
+  const int ntracks = int(app_.project().tracks.size());
+  std::map<std::pair<int, uint32_t>, uint32_t> made;  // (track, copied clip) -> its new clip: links kept
+  std::vector<std::pair<int, Tick>> pasted;
+  int left_out = 0;
   h.begin_group();
-  const uint32_t id = h.add_clip(track, board.length, at);
-  if (id) {
-    Clip copy = board;  // its notes, lanes and name, as a new clip on this track
-    copy.id = id;
-    copy.track = track;
-    h.change_clip(copy);
+  for (const Copied& cp : board_) {
+    const int t = track + cp.dt;
+    if (t >= ntracks) {
+      ++left_out;
+      continue;
+    }
+    const Tick start = at + cp.ds;
+    std::vector<Placement> arr = app_.project().tracks[size_t(t)].arrangement;
+    clear_room(arr, start, start + cp.pl.length);  // what's in the way goes (undo brings it back)
+    uint32_t id = 0;
+    auto m = made.find({t, cp.clip.id});
+    if (m != made.end()) {
+      id = m->second;
+    } else {
+      h.set_arrangement(t, arr);
+      id = h.add_clip(t, cp.clip.length, start);
+      if (!id) continue;
+      Clip c = cp.clip;  // its notes, lanes and name, as a new clip on this track
+      c.id = id;
+      c.track = t;
+      h.change_clip(c);
+      made[{t, cp.clip.id}] = id;
+      arr = app_.project().tracks[size_t(t)].arrangement;
+      clear_room(arr, start, start + cp.pl.length);
+    }
+    arr.push_back(Placement{start, id, cp.pl.offset, cp.pl.length});
+    std::sort(arr.begin(), arr.end(), [](const Placement& a, const Placement& b) { return a.start < b.start; });
+    h.set_arrangement(t, arr);
+    pasted.push_back({t, start});
   }
   h.end_group();
-  app_.message(id ? "Pasted the clip" : "Couldn't paste here");
+  if (pasted.empty()) {
+    app_.message("Couldn't paste here");
+    return;
+  }
+  // What was pasted ends up selected, so Y or B can carry on with it.
+  sel_ = pasted.size() > 1 ? pasted : std::vector<std::pair<int, Tick>>{};
+  app_.invalidate(app_.content_rect());
+  std::string m = pasted.size() == 1 ? "Pasted the clip" : "Pasted " + std::to_string(pasted.size()) + " clips";
+  if (left_out) m += " (" + std::to_string(left_out) + " below the last track left out)";
+  app_.message(m);
+}
+
+int ArrangementView::selected_index(int track, Tick start) const {
+  const auto& tracks = app_.project().tracks;
+  if (track < 0 || track >= int(tracks.size())) return -1;
+  const auto& arr = tracks[size_t(track)].arrangement;
+  for (size_t i = 0; i < arr.size(); ++i)
+    if (arr[i].start == start) return int(i);
+  return -1;
+}
+
+void ArrangementView::select_rect(int t0, int t1, int b0, int b1) {
+  sel_.clear();
+  const auto& tracks = app_.project().tracks;
+  for (int t = std::max(0, t0); t <= t1 && t < int(tracks.size()); ++t)
+    for (const Placement& pl : tracks[size_t(t)].arrangement)
+      if (pl.start >= b0 * bar_ticks() && pl.start < b1 * bar_ticks()) sel_.push_back({t, pl.start});
+  app_.invalidate(app_.content_rect());
+}
+
+void ArrangementView::clear_selection() {
+  if (sel_.empty()) return;
+  sel_.clear();
+  app_.invalidate(app_.content_rect());
+}
+
+void ArrangementView::selection_span(Tick& first, Tick& end) const {
+  first = std::numeric_limits<Tick>::max();
+  end = 0;
+  for (const auto& it : sel_) {
+    const int i = selected_index(it.first, it.second);
+    if (i < 0) continue;
+    const Placement& pl = app_.project().tracks[size_t(it.first)].arrangement[size_t(i)];
+    first = std::min(first, pl.start);
+    end = std::max(end, pl.start + pl.length);
+  }
+}
+
+void ArrangementView::delete_selection() {
+  EditHistory& h = app_.history();
+  const int n = int(sel_.size());
+  h.begin_group();
+  for (int t = 0; t < int(app_.project().tracks.size()); ++t) {
+    std::vector<Placement> arr = app_.project().tracks[size_t(t)].arrangement;
+    const size_t before = arr.size();
+    arr.erase(std::remove_if(arr.begin(), arr.end(),
+                             [&](const Placement& pl) {
+                               return std::find(sel_.begin(), sel_.end(), std::make_pair(t, pl.start)) != sel_.end();
+                             }),
+              arr.end());
+    if (arr.size() != before) h.set_arrangement(t, arr);
+  }
+  h.end_group();
+  sel_.clear();
+  app_.message(n == 1 ? "Clip removed" : std::to_string(n) + " clips removed");
+}
+
+bool ArrangementView::move_selection(int step) {
+  const Tick by = step * bar_ticks();
+  const auto& tracks = app_.project().tracks;
+  // All or nothing: none before bar 1, none onto a clip that isn't moving.
+  std::map<int, std::vector<Placement>> after;
+  for (int t = 0; t < int(tracks.size()); ++t) {
+    bool any = false;
+    std::vector<Placement> arr = tracks[size_t(t)].arrangement;
+    for (Placement& pl : arr)
+      if (std::find(sel_.begin(), sel_.end(), std::make_pair(t, pl.start)) != sel_.end()) {
+        pl.start += by;
+        any = true;
+        if (pl.start < 0) return false;
+      }
+    if (!any) continue;
+    for (size_t i = 0; i < arr.size(); ++i)
+      for (size_t j = i + 1; j < arr.size(); ++j)
+        if (arr[i].start < arr[j].start + arr[j].length && arr[j].start < arr[i].start + arr[i].length) {
+          app_.message("No room to move them");
+          return false;
+        }
+    after[t] = std::move(arr);
+  }
+  EditHistory& h = app_.history();
+  h.begin_group();
+  for (auto& [t, arr] : after) {
+    std::sort(arr.begin(), arr.end(), [](const Placement& a, const Placement& b) { return a.start < b.start; });
+    h.set_arrangement(t, arr);
+  }
+  h.end_group();
+  for (auto& it : sel_) it.second += by;
+  return true;
+}
+
+void ArrangementView::duplicate_selection() {
+  Tick first, end;
+  selection_span(first, end);
+  if (end <= first) return;
+  const Tick bar = bar_ticks();
+  const Tick shift = (end - first + bar - 1) / bar * bar;  // whole bars, so the copies stay on the grid
+  EditHistory& h = app_.history();
+  std::vector<std::pair<int, Tick>> copies;
+  h.begin_group();
+  for (int t = 0; t < int(app_.project().tracks.size()); ++t) {
+    std::vector<Placement> arr = app_.project().tracks[size_t(t)].arrangement;
+    std::vector<Placement> add;
+    for (const Placement& pl : arr)
+      if (std::find(sel_.begin(), sel_.end(), std::make_pair(t, pl.start)) != sel_.end()) {
+        Placement c = pl;
+        c.start += shift;
+        add.push_back(c);
+      }
+    if (add.empty()) continue;
+    for (const Placement& c : add) clear_room(arr, c.start, c.start + c.length);  // replaced
+    for (const Placement& c : add) arr.push_back(c), copies.push_back({t, c.start});
+    std::sort(arr.begin(), arr.end(), [](const Placement& a, const Placement& b) { return a.start < b.start; });
+    h.set_arrangement(t, arr);
+  }
+  h.end_group();
+  sel_ = copies;  // the copies, so Y again carries on
+  cursor_bar_ = std::max(0, cursor_bar_) + int(shift / bar);
+  app_.message("Duplicated " + std::to_string(copies.size()) + " clips (linked)");
 }
 
 void ArrangementView::clamp_scroll(const Layout& l) {
@@ -155,7 +344,7 @@ void ArrangementView::open_track_settings(int track, int select_row) {
   };
   const Track& tr = app.project().tracks[size_t(track)];
   const bool kit = tr.instrument == InstrumentType::Sampler && tr.sampler.mode == SamplerMode::Kit;
-  fields.push_back({kit ? "Voices per drum" : "Voices",
+  fields.push_back({kit ? "Polyphony per drum" : "Polyphony",
                     [&app, track] { return voices_label(app.project().tracks[size_t(track)].voices); },
                     [&app, track, flags](int step, bool) {
                       const Track& t = app.project().tracks[size_t(track)];
@@ -323,6 +512,7 @@ void ArrangementView::handle_input() {
 
   // A: create or select; held: resize (or change engine on the header).
   if (in.pressed(kA)) {
+    clear_selection();
     a_used_ = false;
     a_clip_ = 0;
     h.begin_gesture();
@@ -381,7 +571,17 @@ void ArrangementView::handle_input() {
     b_used_ = false;
     h.begin_gesture();
   }
-  if (in.held(kB) && pi >= 0) {
+  if (in.held(kB) && !sel_.empty()) {
+    const int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
+    if (step) {
+      if (move_selection(step)) cursor_bar_ = std::max(0, cursor_bar_ + step);
+      Tick first, end;
+      selection_span(first, end);
+      edge_bar_ = step > 0 ? int((end - 1) / bar_ticks()) : int(first / bar_ticks());
+      b_used_ = true;
+      moved = true;
+    }
+  } else if (in.held(kB) && pi >= 0) {
     int step = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
     if (step) {
       Placement moved_pl = arr[size_t(pi)];
@@ -402,12 +602,48 @@ void ArrangementView::handle_input() {
     }
   }
   if (in.released(kB)) {
-    if (!b_used_ && pi >= 0) remove(track, pi);
+    if (!b_used_ && !sel_.empty()) delete_selection(), moved = true;
+    else if (!b_used_ && pi >= 0) remove(track, pi);
     h.end_gesture();
   }
 
-  // Y: duplicate after the clip (the copy plays the same clip). With A held, see above.
-  if (in.pressed(kY) && pi >= 0 && !in.held(kA)) moved = duplicate(track, pi);
+  // Y held + d-pad: select (see the d-pad below); Y held still: select the clip under the cursor.
+  // Tapped: duplicate the selection, or the clip, after itself (the copy plays the same clip). With
+  // A held, see above.
+  if (in.pressed(kY)) {
+    y_used_ = false;
+    y_ignore_ = in.held(kA);
+    y_anchor_track_ = track;
+    y_anchor_bar_ = std::max(0, cursor_bar_);
+    y_down_us_ = app_.platform().micros();
+  }
+  if (in.held(kY) && in.held(kA)) y_ignore_ = true;
+  // Y held still a moment on a clip: select it there and then (the d-pad can still grow the
+  // rectangle from it), so that letting go doesn't duplicate.
+  if (in.held(kY) && !y_used_ && !y_ignore_ && cursor_bar_ >= 0 &&
+      app_.platform().micros() - y_down_us_ >= kYSelectUs) {
+    y_used_ = true;
+    select_rect(track, track, y_anchor_bar_, y_anchor_bar_ + 1);
+    app_.invalidate_all();  // the hints change too
+    moved = true;
+  }
+  if (in.released(kY) && y_ignore_) {
+    y_ignore_ = true;
+  } else if (in.released(kY)) {
+    y_ignore_ = true;  // until the next press
+    if (y_used_) {
+      const int b = std::max(0, cursor_bar_);
+      select_rect(std::min(y_anchor_track_, track), std::max(y_anchor_track_, track), std::min(y_anchor_bar_, b),
+                  std::max(y_anchor_bar_, b) + 1);
+      app_.message(sel_.empty() ? std::string("No clips there") : sel_.size() == 1 ? std::string("1 clip selected")
+                                                                                  : std::to_string(sel_.size()) + " clips selected");
+    } else if (!sel_.empty()) {
+      duplicate_selection();
+    } else if (pi >= 0) {
+      duplicate(track, pi);
+    }
+    moved = true;
+  }
 
   // X: open the clip in the roll; the track's settings (on its header); the project's.
   if (in.pressed(kX)) {
@@ -435,18 +671,31 @@ void ArrangementView::handle_input() {
       return true;
     };
     int first = 0, end = 0;
+    const bool selecting = in.held(kY);  // a bar at a time, never onto the header
+    const bool dpad = in.pressed_or_repeat(kLeft | kRight | kUp | kDown);
     if (in.pressed_or_repeat(kLeft)) {
-      cursor_bar_ = bars_of(track, cursor_bar_, first, end) ? first - 1 : cursor_bar_ - 1;
-      if (bars_of(track, cursor_bar_, first, end)) cursor_bar_ = first;  // onto the clip before
-      cursor_bar_ = std::max(-1, cursor_bar_);
+      if (selecting) {
+        cursor_bar_ = std::max(0, cursor_bar_ - 1);
+      } else {
+        cursor_bar_ = bars_of(track, cursor_bar_, first, end) ? first - 1 : cursor_bar_ - 1;
+        if (bars_of(track, cursor_bar_, first, end)) cursor_bar_ = first;  // onto the clip before
+        cursor_bar_ = std::max(-1, cursor_bar_);
+      }
       moved = true;
     }
     if (in.pressed_or_repeat(kRight)) {
-      cursor_bar_ = bars_of(track, cursor_bar_, first, end) ? end : cursor_bar_ + 1;
+      if (selecting) cursor_bar_ = std::max(0, cursor_bar_ + 1);
+      else cursor_bar_ = bars_of(track, cursor_bar_, first, end) ? end : cursor_bar_ + 1;
       moved = true;
     }
     if (in.pressed_or_repeat(kUp)) app_.set_track(track - 1), moved = true;
     if (in.pressed_or_repeat(kDown)) app_.set_track(track + 1), moved = true;
+    if (dpad && selecting) {
+      if (cursor_bar_ < 0) cursor_bar_ = 0;
+      y_used_ = true;
+    } else if (dpad) {
+      clear_selection();  // the selection stays only until the cursor moves on
+    }
   }
   if (moved || in.pressed(~0u)) {
     follow_cursor();
@@ -552,8 +801,14 @@ std::vector<Hint> ArrangementView::hints() const {
     if (in.held(kY)) return {{"Left/Right", "repeat"}};
     return {{"Left/Right", "length"}, {"Y", "repeat"}};
   }
+  if (in.held(kY) && y_used_) return {{"D-pad", "select clips"}, {"release", "select"}};
+  if (in.held(kY))
+    return {{"D-pad", "select clips"}, {"hold", "select clip"}, {"release", sel_.empty() ? "duplicate" : "duplicate selection"}};
+  if (in.held(kB) && !sel_.empty()) return {{"Left/Right", "move selection"}, {"release", "delete selection"}};
   if (in.held(kB)) return {{"Left/Right", "move clip"}, {"release", "delete"}};
   if (in.held(kL) || in.held(kR)) return {{"Left/Right", "zoom"}, {"Up/Down", "page"}, {"Start", "from cursor"}};
+  if (!sel_.empty())
+    return {{"B", "delete them"}, {"Y", "duplicate"}, {"Sel+Y", "copy"}, {"B+Left/Right", "move"}};
   if (cursor_bar_ < 0) return {{"A+Left/Right", "engine"}, {"X", "track settings"}, {"Select+Right", "roll"}};
   if (placement_at(app_.track(), cursor_bar_) < 0) return {{"A", "new clip"}, {"X", "menu"}, {"Start", "play"}};
   return {{"A", "select"}, {"B", "delete"}, {"Y", "duplicate"}, {"X", "open"}, {"Start", "play"}};
@@ -585,6 +840,13 @@ void ArrangementView::draw(Canvas& c) {
     c.text(ruler_f, x + app_.u(4), base, std::to_string(bar + 1).c_str(), th.text);
   }
   c.fill(Rect{content.x, l.ruler.bottom() - line, content.w, line}, th.text);
+
+  // Y held + d-pad: the rectangle being selected, from where Y went down to the cursor: a wash
+  // behind the clips, as in the roll. The clips starting in it show as selected while it grows.
+  const bool boxing = app_.input().held(kY) && y_used_ && !y_ignore_;
+  const int box_b0 = std::min(y_anchor_bar_, std::max(0, cursor_bar_)),
+            box_b1 = std::max(y_anchor_bar_, std::max(0, cursor_bar_)) + 1;
+  const int box_t0 = std::min(y_anchor_track_, app_.track()), box_t1 = std::max(y_anchor_track_, app_.track());
 
   // Rows.
   const Tick loop_end = std::max(bar_ticks(), p.song_end());
@@ -631,16 +893,23 @@ void ArrangementView::draw(Canvas& c) {
       if (bars_per_cell_ == 1 || bar % 4 == 0) c.vline(x, y, y + l.row_h, bar % 4 == 0 ? th.grid_bar : th.grid_beat);
     }
     c.hline(lane.x, lane.right(), y + l.row_h - 1, th.grid_step);
+    if (boxing && t >= box_t0 && t <= box_t1)
+      c.fill(Rect{bar_x(l, box_b0), y, bar_x(l, box_b1) - bar_x(l, box_b0), l.row_h}.intersect(lane), th.selection_fill);
 
     // Clips, cut off at the lane's edges when they start before the scrolled view: a pale fill of
-    // the track's colour, the notes in a deep shade of it.
-    const Color fill = th.track_fill(int(tr.colour)), ink = th.track_ink(int(tr.colour));
+    // the track's colour, the notes in a deep shade of it. Selected, as selected notes are in the
+    // roll: solid in the deep shade, the notes in the pale.
+    const Color pale = th.track_fill(int(tr.colour)), deep = th.track_ink(int(tr.colour));
     const Rect saved_clip = c.clip();
     c.set_clip(saved_clip.intersect(lane));
     for (const Placement& pl : tr.arrangement) {
       int x0 = bar_x(l, double(pl.start) / bar_ticks()), x1 = bar_x(l, double(pl.start + pl.length) / bar_ticks());
       if (x1 < lane.x || x0 > lane.right()) continue;
       Rect block{x0 + 1, y + int(app_.u(4)), x1 - x0 - 2, l.row_h - int(app_.u(8))};
+      const int start_bar = int(pl.start / bar_ticks());
+      const bool selected = boxing ? t >= box_t0 && t <= box_t1 && start_bar >= box_b0 && start_bar < box_b1
+                                   : std::find(sel_.begin(), sel_.end(), std::make_pair(t, pl.start)) != sel_.end();
+      const Color fill = selected ? deep : pale, ink = selected ? pale : deep;
       c.fill(block, fill);
       const Clip* clip = p.find_clip(pl.clip_id);
       if (clip && clip->length > 0) {
@@ -692,6 +961,12 @@ void ArrangementView::draw(Canvas& c) {
       const Placement& pl = p.tracks[size_t(app_.track())].arrangement[size_t(pi)];
       int x0 = bar_x(l, double(pl.start) / bar_ticks()), x1 = bar_x(l, double(pl.start + pl.length) / bar_ticks());
       cur = Rect{x0 + 1, cur.y, x1 - x0 - 2, cur.h};
+    }
+    // The corners stand off above and below, but not sideways: the next clip along is only a pixel
+    // or two away, and they'd reach into it.
+    if (cursor_bar_ >= 0) {
+      const int off = int(3 * app_.u(1));
+      cur = Rect{cur.x + off, cur.y, cur.w - 2 * off, cur.h};
     }
     // A clip that starts before the view: its corners stop at the grid's edge.
     const Rect saved_clip = c.clip();
@@ -866,6 +1141,7 @@ void ArrangementView::open_bar_menu(int track, int bar) {
 }
 
 void ArrangementView::pointer(const Gesture& g) {
+  if (g.kind == Gesture::Press || g.kind == Gesture::LongPress) clear_selection();  // the buttons' selection
   const Layout l = layout();
   const Rect content = app_.content_rect();
   EditHistory& h = app_.history();

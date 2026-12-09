@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <strings.h>
@@ -1096,9 +1097,25 @@ bool Sdl2Platform::write_file(const char* name, const std::vector<uint8_t>& data
   if (!f) return false;
   bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
   ok = std::fflush(f) == 0 && ok;
+#if defined(TWILL_HANDHELD) && defined(__linux__)
+  // Onto the card now, rather than whenever the system gets round to it: on the Brick Pro card
+  // access is heard as static, and Twill saves when the music is stopped, so it should land then.
+  ok = fsync(fileno(f)) == 0 && ok;
+#endif
   ok = std::fclose(f) == 0 && ok;
   if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
   if (!ok) std::remove(tmp.c_str());
+#if defined(TWILL_HANDHELD) && defined(__linux__)
+  if (ok) {  // and the rename too
+    const size_t slash = path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+      fsync(fd);
+      close(fd);
+    }
+  }
+#endif
   if (ok) persist();
   return ok;
 }

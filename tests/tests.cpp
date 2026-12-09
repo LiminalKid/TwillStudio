@@ -2680,6 +2680,140 @@ void test_ui_arrangement_steps_over_clips() {
   CHECK(ui.app.arrangement().cursor_song_position() == 0);
 }
 
+// Y held + d-pad selects the clips starting in a rectangle; Select + Y copies them, Select + R pastes
+// independent copies at the cursor keeping their layout (replacing what's in the way, links among
+// them kept) and leaves them selected; Y duplicates the selection, linked, after itself; B held +
+// Right moves it; B deletes it; undo brings it back.
+void test_ui_arrangement_selection() {
+  using twill::Placement;
+  UiDriver ui;
+  const Tick bar = 4 * twill::kTicksPerQuarter;
+  auto& tracks = ui.app.project().tracks;
+  const uint32_t kick = tracks[0].arrangement.at(0).clip_id, snare = tracks[1].arrangement.at(0).clip_id;
+  ui.app.history().set_arrangement(0, {Placement{0, kick, 0, bar}, Placement{bar, kick, 0, bar}});
+  ui.app.history().set_arrangement(1, {Placement{0, snare, 0, 2 * bar}});
+  auto starts = [&](int t) {
+    std::vector<int> v;
+    for (const Placement& pl : tracks[size_t(t)].arrangement) v.push_back(int(pl.start / bar));
+    std::sort(v.begin(), v.end());
+    return v;
+  };
+  auto at = [&](int t, int b) -> const Placement* {
+    for (const Placement& pl : tracks[size_t(t)].arrangement)
+      if (pl.start == b * bar) return &pl;
+    return nullptr;
+  };
+  // Select: Y down on Kick bar 1, Right and Down, Y up: Kick bars 1 and 2, Snare bar 1.
+  ui.step(twill::kY);
+  ui.step(twill::kY | twill::kRight);
+  ui.step(twill::kY);
+  ui.step(twill::kY | twill::kDown);
+  ui.step(twill::kY);
+  ui.step(0);
+  CHECK_MSG(ui.app.arrangement().selected_count() == 3, "%d selected", ui.app.arrangement().selected_count());
+  CHECK(starts(0) == std::vector<int>({0, 1}));  // Y's release selected, it didn't duplicate
+  ui.tap(twill::kY, twill::kSelect);
+  CHECK_MSG(ui.app.message_text() == "Copied 3 clips", "%s", ui.app.message_text().c_str());
+
+  // Paste on Kick at bar 3: Kick 3 and 4 (one new clip, placed twice), Snare 3-4.
+  ui.tap(twill::kUp);  // Kick, bar 2: the cursor moving lets the selection go
+  CHECK(ui.app.arrangement().selected_count() == 0);
+  ui.tap(twill::kRight);  // past the bar-2 clip: bar 3
+  ui.tap(twill::kR, twill::kSelect);
+  CHECK(starts(0) == std::vector<int>({0, 1, 2, 3}));
+  CHECK(starts(1) == std::vector<int>({0, 2}));
+  const Placement *k3 = at(0, 2), *k4 = at(0, 3), *s3 = at(1, 2);
+  CHECK(k3 && k4 && s3);
+  if (!k3 || !k4 || !s3) return;
+  CHECK(k3->clip_id == k4->clip_id && k3->clip_id != kick);  // independent of the original, linked to each other
+  CHECK(s3->clip_id != snare && s3->length == 2 * bar);
+  const twill::Clip* sc = ui.app.project().find_clip(s3->clip_id);
+  CHECK(sc && sc->notes == ui.app.project().find_clip(snare)->notes);
+  CHECK(ui.app.arrangement().selected_count() == 3);  // the pasted clips
+
+  // Y: duplicated after themselves (bars 5-6), linked; the copies selected.
+  const uint32_t pasted_kick = k3->clip_id, pasted_snare = s3->clip_id;
+  ui.tap(twill::kY);
+  CHECK(starts(0) == std::vector<int>({0, 1, 2, 3, 4, 5}));
+  CHECK(starts(1) == std::vector<int>({0, 2, 4}));
+  CHECK(at(0, 4) && at(0, 4)->clip_id == pasted_kick && at(1, 4) && at(1, 4)->clip_id == pasted_snare);
+  CHECK(ui.app.arrangement().selected_count() == 3);
+
+  // B held + Right: the copies a bar later.
+  ui.step(twill::kB);
+  ui.step(twill::kB | twill::kRight);
+  ui.step(twill::kB);
+  ui.step(0);
+  CHECK(starts(0) == std::vector<int>({0, 1, 2, 3, 5, 6}));
+  CHECK(starts(1) == std::vector<int>({0, 2, 5}));
+  // B: gone; undo: back.
+  ui.tap(twill::kB);
+  CHECK(starts(0) == std::vector<int>({0, 1, 2, 3}));
+  CHECK(starts(1) == std::vector<int>({0, 2}));
+  ui.tap(twill::kB, twill::kSelect);
+  CHECK(starts(0) == std::vector<int>({0, 1, 2, 3, 5, 6}));
+
+  // Pasting over clips replaces them: on Hats at bar 1 (one clip, 8 bars long), with Bass below.
+  auto to_bar_1 = [&] {
+    for (int i = 0; i < 20 && ui.app.arrangement().cursor_bar() != 0; ++i)
+      ui.tap(ui.app.arrangement().cursor_bar() < 0 ? twill::kRight : twill::kLeft);
+  };
+  ui.tap(twill::kDown);
+  ui.tap(twill::kDown);  // Hats
+  to_bar_1();
+  ui.step(twill::kY);  // select Kick and Snare at bar 1 again, from Hats up
+  ui.step(twill::kY | twill::kUp);
+  ui.step(twill::kY);
+  ui.step(twill::kY | twill::kUp);
+  ui.step(twill::kY);
+  ui.step(twill::kY | twill::kRight);
+  ui.step(twill::kY);
+  ui.step(0);
+  // That took in Hats' 8-bar clip too (it starts at bar 1): 4 clips.
+  CHECK_MSG(ui.app.arrangement().selected_count() == 4, "%d selected", ui.app.arrangement().selected_count());
+  ui.tap(twill::kY, twill::kSelect);
+  for (int i = 0; i < 3; ++i) ui.tap(twill::kDown);  // Bass, whose 8-bar clip is replaced
+  CHECK(ui.app.track() == 3);
+  to_bar_1();
+  ui.tap(twill::kR, twill::kSelect);
+  CHECK(starts(3) == std::vector<int>({0, 1}));  // Kick's two bars
+  CHECK(starts(4) == std::vector<int>({0}) && tracks[4].arrangement[0].length == 2 * bar);  // Snare's, over Chords
+  CHECK(starts(5).size() == 1 && tracks[5].arrangement[0].length == 8 * bar);  // Hats' long clip, over Lead
+}
+
+// Y duplicates when it's let go of, not when it goes down; a Y whose press went to Select + Y
+// (copy) does nothing when let go of after Select.
+void test_ui_arrangement_y_on_release() {
+  UiDriver ui;
+  const size_t placed = ui.app.project().tracks[0].arrangement.size();
+  ui.step(twill::kY);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == placed);
+  ui.step(0);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == placed + 1);
+  ui.step(twill::kSelect);
+  ui.step(twill::kSelect | twill::kY);  // copy
+  ui.step(twill::kY);  // Select up first
+  ui.step(0);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == placed + 1);
+}
+
+// Y held still for half a second selects the clip under the cursor instead of duplicating it, and
+// Select + Y then copies just that clip.
+void test_ui_arrangement_y_hold_selects() {
+  UiDriver ui;
+  const size_t placed = ui.app.project().tracks[0].arrangement.size();
+  for (int i = 0; i < 20; ++i) ui.step(twill::kY);  // 320 ms: not yet
+  CHECK(ui.app.arrangement().selected_count() == 0);
+  for (int i = 0; i < 20; ++i) ui.step(twill::kY);  // 640 ms
+  CHECK_MSG(ui.app.arrangement().selected_count() == 1, "%d selected", ui.app.arrangement().selected_count());
+  ui.step(0);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == placed);  // no duplicate
+  CHECK(ui.app.arrangement().selected_count() == 1);
+  // A quick tap still duplicates (the selection, now).
+  ui.tap(twill::kY);
+  CHECK(ui.app.project().tracks[0].arrangement.size() == placed + 1);
+}
+
 // Undo after deleting a clip, letting go of Select before B: the clip comes back and stays. (B's
 // release used to reach the arrangement as a plain B, which deletes on release.)
 void test_ui_undo_delete_select_first() {
@@ -2792,7 +2926,7 @@ void test_ui_pick_multisample() {
   for (int i = 0; i < 6; ++i) ui.tap(twill::kRight);  // engine -> Sampler, Slicer, Drum kit, Multisampler
   CHECK(ui.app.project().tracks[0].sampler.mode == twill::SamplerMode::Multi);
   CHECK(std::string(twill::App::sound_name(ui.app.project().tracks[0])) == "Multisampler");
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Library preset
+  ui.tap(twill::kDown, 0, 4);  // past Load, Save and Polyphony: Library preset
   ui.tap(twill::kA);     // the browser, in samples/: [Up a folder], Factory/ (selected), Piano/
   ui.tap(twill::kDown);
   ui.tap(twill::kA);     // into Piano/: [Up a folder], s/ (selected), Piano.dspreset; no WAVs listed
@@ -2814,7 +2948,7 @@ void test_ui_pick_multisample() {
     ui.app.history().change_track(0, one);
     ui.app.pick_multisample(0, "samples/Piano/Piano.dspreset");
     CHECK(ui.wait_for_loads());
-    CHECK(ui.app.notice_open() && ui.app.notice_text().find("raise Voices") != std::string::npos);
+    CHECK(ui.app.notice_open() && ui.app.notice_text().find("raise Polyphony") != std::string::npos);
     ui.tap(twill::kA);
     one = ui.app.project().tracks[0];
     one.voices = 8;
@@ -2982,8 +3116,7 @@ void test_ui_browser_up_a_folder() {
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
   ui.tap(twill::kLeft, twill::kSelect);  // -> sound view
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // engine -> sampler
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: mode
-  ui.tap(twill::kDown);  // sample
+  ui.tap(twill::kDown, 0, 4);  // past Load, Save and Polyphony: Sample
   ui.tap(twill::kA);     // the browser, in samples/: [Up a folder], Factory/ (selected)
   ui.tap(twill::kA);     // into Factory/: [Up a folder], 36 Kick.wav (selected), ...
   ui.tap(twill::kUp);    // "Up a folder"
@@ -3048,7 +3181,7 @@ void test_ui_browser_bundles() {
   ui.tap(twill::kLeft, twill::kSelect);
   ui.tap(twill::kLeft, twill::kSelect);  // sound view
   for (int i = 0; i < 6; ++i) ui.tap(twill::kRight);  // Multisampler
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Library preset
+  ui.tap(twill::kDown, 0, 4);  // past Load, Save and Polyphony: Library preset
   ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected), Libs/
   ui.tap(twill::kDown);
   ui.tap(twill::kA);     // Libs/: [Up a folder], Museum (selected; a folder of presets), Piano (its preset)
@@ -3080,7 +3213,7 @@ void test_ui_browser_jumps() {
   ui.tap(twill::kLeft, twill::kSelect);
   ui.tap(twill::kLeft, twill::kSelect);  // sound view
   for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // Sampler
-  ui.tap(twill::kDown, 0, 3);  // past Load and Save: Sample
+  ui.tap(twill::kDown, 0, 4);  // past Load, Save and Polyphony: Sample
   ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected), Many/
   ui.tap(twill::kDown);
   ui.tap(twill::kA);     // Many/: [Up a folder], f00 (selected) ... f24
@@ -5677,6 +5810,27 @@ void test_ui_autosave_and_reload() {
   second.stop();
 }
 
+// While the song plays nothing is saved (card access is heard on some handhelds); it is once it stops.
+void test_ui_autosave_waits_for_stop() {
+  UiDriver ui;
+  ui.audio = true;
+  ui.tap(twill::kStart);
+  ui.step(0);
+  CHECK(ui.app.engine().playing());
+  ui.tap(twill::kRight, twill::kSelect);
+  ui.tap(twill::kRight);
+  ui.tap(twill::kA);
+  for (int i = 0; i < 200; ++i) ui.step(0);  // a few seconds pass
+  const std::vector<uint8_t> edited = twill::save_project(ui.app.project());
+  std::vector<uint8_t> saved;
+  CHECK(ui.platform.read_file(twill::App::kAutosaveName, saved) && saved != edited);
+  CHECK(ui.app.engine().playing());
+  ui.tap(twill::kStart);  // stop
+  ui.step(0);
+  CHECK(!ui.app.engine().playing());
+  CHECK(ui.platform.read_file(twill::App::kAutosaveName, saved) && saved == edited);
+}
+
 // A screenshot on request: the request file is taken, and the frame saved as a BMP the canvas's
 // size, the next one under a new number.
 void test_ui_screenshot_on_request() {
@@ -6179,6 +6333,10 @@ int main(int argc, char** argv) {
       {"ui_midi_record_and_clock", test_ui_midi_record_and_clock},
       {"ui_follow_midi_clock", test_ui_follow_midi_clock},
       {"ui_autosave_and_reload", test_ui_autosave_and_reload},
+      {"ui_autosave_waits_for_stop", test_ui_autosave_waits_for_stop},
+      {"ui_arrangement_selection", test_ui_arrangement_selection},
+      {"ui_arrangement_y_on_release", test_ui_arrangement_y_on_release},
+      {"ui_arrangement_y_hold_selects", test_ui_arrangement_y_hold_selects},
       {"ui_screenshot_on_request", test_ui_screenshot_on_request},
       {"ui_quit_menu", test_ui_quit_menu},
       {"ui_quitting", test_ui_quitting},

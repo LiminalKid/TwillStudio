@@ -250,7 +250,10 @@ fixed-size arrays with the UI. Instead:
 - Each track has **1–8 voices** (default 1 for Plaits, 4 for Sampler), with oldest-note stealing.
   Mono tracks get legato and glide, as on the M8.
 - *As built:* in a kit, Voices counts per drum (per note): drums never cut each other off, even at
-  one voice, while a drum hit again cuts off its own last hit. The row reads "Voices per drum".
+  one voice, while a drum hit again cuts off its own last hit. The row reads "Polyphony per drum".
+- *As built (2026-12-09):* the row is called **Polyphony** (it was "Voices"), and sits at the top
+  of the Sound page (under Engine and the preset rows), since a player looking for polyphony didn't find it at the bottom.
+  A track keeps it when its engine changes.
 - *As built (2026-11-15):* **kit drums are one-shots.** A drum plays to the end of its sample however
   short its note: the note's end (or a live key's release) doesn't release it. It stops early when its
   choke group cuts it, when it is stolen (at one voice per drum, by its own next hit) or at Stop. The
@@ -258,7 +261,7 @@ fixed-size arrays with the UI. Instead:
   at the note's end.
 - *As built:* on a one-voice macro track every note retriggers, including a note that starts
   exactly where the last one ended. A note with **glide** slurs into the next pitch with no
-  retrigger. **Voices: Legato** (one step below 1; stored as 0) slurs every overlapping or touching
+  retrigger. **Polyphony: Legato** (one step below 1; stored as 0) slurs every overlapping or touching
   note without sliding. In ADSR mode the low-pass gate stays open and the ADSR is a plain amplifier
   after it; a retrigger restarts the attack from zero, ramping down to it over one grid block.
 - *As built (device):* the whole engine averages about 37% of one Brick Pro core on the demo song
@@ -629,7 +632,7 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   songs from before load as) or *Lo-fi* (the 12-bit original). PROJ version 7. Switching starts the
   other one empty. The clean tail sleeps later (about 9 s after a sound at the default size); on the
   Mac it costs a little less than the 12-bit one (3.9 against 5.2 us a 256-frame block).
-- *As built (after 0.8.1):* a track's **Timing** (Sound page, after Voices; MIDI out tracks too):
+- *As built (after 0.8.1):* a track's **Timing** (Sound page, after Drive; MIDI out tracks too):
   -250..+250 ms, shown as "On the beat", "30 ms early" or "30 ms late". The notes stay where they
   are; the engine looks that much ahead of (early) or behind (late) the transport for that track's
   notes, so a slow-starting sample can land on the beat. In milliseconds rather than ticks, so it
@@ -1003,7 +1006,7 @@ when built with uncommitted changes), build date, audio and screen. `cmake/versi
 | B held + d-pad | move the selected note(s) in time and pitch |
 | A or B held + L + left/right | fine: resize or move by an eighth of the grid step, off the grid (the cursor stays on it, and finds any note overlapping its cell) |
 | X on a note: Start, Length | move or resize by an eighth of the grid (R: a whole step); "Snap to grid" puts the selected notes back on it, and the clip panel's "Snap all notes to grid" does the whole clip |
-| Select + Y / Select + R | copy the selected notes (or the one under the cursor) / paste them at the cursor, keeping pitches and spacing; also Copy and Cut in the note panel and "Paste at cursor" in the clip panel. In the arrangement: copy a clip / paste an independent copy at the cursor on any track |
+| Select + Y / Select + R | copy the selected notes (or the one under the cursor) / paste them at the cursor, keeping pitches and spacing; also Copy and Cut in the note panel and "Paste at cursor" in the clip panel. In the arrangement: copy the selected clips (or the one under the cursor) / paste independent copies at the cursor, keeping their tracks and bars relative to the first copied clip, replacing clips in the way and leaving the pasted ones selected (copies of one linked clip stay linked to each other; tracks past the last are left out) |
 | Y held + d-pad | extend a selection rectangle; then A/B act on all selected notes |
 | X | open the inspector for the selection (velocity, probability, glide, parameter locks) |
 | L / R held + d-pad | in the roll: the grid (left/right; the view zooms with it, and a message names the new grid) and scroll by page (up/down); in the arrangement: zoom |
@@ -1048,6 +1051,21 @@ an empty bar makes a one-bar clip, A held + left/right resizes a clip by bars (o
 changes engine), B deletes, B held + left/right moves a clip, Y duplicates it (linked: the copy
 plays the same clip), X opens it in the roll (on a header: the track's settings). Projects
 autosave a few seconds after each change and when quitting.
+
+**Selecting clips:** Y held + d-pad stretches a rectangle (a bar at a time, across tracks) from
+where Y went down; letting go selects the clips that start in it (a clip that only reaches into it
+isn't taken, and clips are never cut). Y held still for half a second selects the clip under the
+cursor on its own (the d-pad can still grow the rectangle from there), so letting go doesn't
+duplicate it. Then B deletes them, B held + left/right moves them (all or
+nothing: none before bar 1 or onto another clip), Y duplicates them, linked, straight after the
+latest end (rounded up to a bar; clips in the way are replaced) and selects the copies, and
+Select + Y copies them. Y on its own acts when it's let go of, so that it can start a selection:
+on a selection it duplicates that, else the clip under the cursor. Moving the cursor, A, or the
+pointer lets the selection go. It looks as the roll's selection does: the rectangle is a pale
+wash behind the clips (the cursor's corners stay), and selected clips are solid in the track's deep
+shade, notes in the pale. (Tried 2026-12-09: a red outline and wash; the track's full colour with
+a dashed, grey, translucent red or dotted line round the rectangle. Chosen for matching the roll;
+the wash hardly shows over clips, so the clips turning dark is what shows the selection.)
 
 **As built in M4 and M5:**
 
