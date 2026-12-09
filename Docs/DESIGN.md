@@ -1080,7 +1080,10 @@ autosave a few seconds after each change and when quitting.
   level, limiter), all the song's length plus 3 s. They add up to the mix before the master in
   level and sound, though not sample for sample: rendered alone, a track's notes can land on voices
   whose oscillators sit at other phases, and noise-based engines draw other random numbers. Loading
-  or starting anew with unsaved changes asks for a second press.
+  or starting anew with unsaved changes asks for a second press. Both renders ask first (a card:
+  "Render audio?" or "Render stems?", "Playback will be stopped."; A renders, B cancels), then stop
+  playback and work a slice a frame (25 ms) behind a progress bar (the track and its place, for stems),
+  so the screen stays alive; B cancels, leaving any stems already written.
 - **MIDI:** notes from any connected keyboard play the current track. "Record from MIDI" in the
   settings panel arms recording ("Rec" in the top bar): while playing, notes are recorded into the open clip, snapped to 1/16.
   MIDI clock (24 per beat) with start and stop goes out when switched on. *Polish round:* the

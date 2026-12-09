@@ -227,6 +227,12 @@ class App {
   bool save_project_file();
   bool load_project_file(const std::string& name);
   void new_project();
+  // Render to WAV and Render stems in the main menu ask first ("Playback will be stopped."), then
+  // work a slice a frame behind a progress bar, so the screen stays alive and B can cancel.
+  void ask_render(bool stems);
+  bool render_dialog_open() const { return render_confirm_ || render_job_ != nullptr; }
+  bool rendering() const { return render_job_ != nullptr; }
+  int render_percent() const;  // of the whole job
   bool render_song_to_wav();
   // Each track that plays in the mix as its own 32-bit float WAV, with its share of the chorus,
   // delay and reverb but none of the master section, so that they add up to the mix before it:
@@ -331,6 +337,8 @@ class App {
   void pump_loads();  // takes a finished preset load, and starts the next
   void apply_pick(int track, const std::string& path, const Multisample& m);
   void draw_notice(Canvas& c);
+  Rect draw_card(Canvas& c, const std::string& title, const std::string& body, int extra_h);
+  void draw_render_dialog(Canvas& c);
   void sync_engine();
   void autosave(bool force);
   void layout(const Canvas& c);
@@ -470,6 +478,19 @@ class App {
   bool write_sound_preset(int track, const std::string& name);  // false: not saved (asked first)
   std::string name_draft_;
   int name_cursor_ = 0;
+  // Rendering: the question, then the job working behind its progress bar.
+  struct OfflinePass;
+  struct RenderJob;
+  std::unique_ptr<OfflinePass> begin_offline(const Project& song, bool master);
+  bool step_offline(OfflinePass& pass, uint64_t budget_us);  // true once done; 0: no limit
+  std::unique_ptr<RenderJob> make_render_job(bool stems);
+  bool step_render(RenderJob& job, uint64_t budget_us);      // true once the job is over
+  void handle_render_confirm();
+  void handle_render();
+  std::string render_status() const;
+  bool render_confirm_ = false, render_job_stems_ = false;
+  std::unique_ptr<RenderJob> render_job_;
+  int render_shown_ = -1;  // the percentage on screen
   // Discard confirmations.
   std::string confirm_what_;
   uint64_t confirm_until_us_ = 0;
