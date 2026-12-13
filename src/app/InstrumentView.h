@@ -35,6 +35,9 @@
 
 namespace twill {
 
+// Text wrapped into lines no wider than `w` (InstrumentView.cpp).
+std::vector<std::string> wrap(const Font& f, const std::string& text, float w);
+
 class InstrumentView {
  public:
   explicit InstrumentView(App& app) : app_(app) {}
@@ -60,11 +63,17 @@ class InstrumentView {
   Rect kit_pad_rect(int slot) const;
   int selection() const { return sel_; }
   int browser_selection() const { return bsel_; }
+  // At the last draw of the Sound page: an explanation that needed more than kHelpLines, or "".
+  const std::string& help_overflow() const { return help_overflow_; }
   int kit_slot() const { return kit_slot_; }
   enum Mark { kMarkStart, kMarkLoopStart, kMarkLoopEnd, kMarkEnd };  // the sample editor's points
   bool slices_open() const { return slices_open_; }
   bool sample_editor_open() const { return sample_open_; }
-  bool editor_open() const { return slices_open_ || sample_open_; }  // full screen: no Sel+X hint
+  bool editor_open() const { return slices_open_ || sample_open_ || kit_open_; }  // full screen: no Sel+X hint
+  bool kit_open() const { return kit_open_; }
+  int kit_pad() const { return kit_slot_; }  // the pad chosen in the kit editor (and played by Y on the Sound page)
+  // Select + Y / Select + R in the kit editor: copy the chosen pad, or paste onto it. Else nothing.
+  void kit_copy_paste(bool copy);
   Rect tuner_rect() const { return tuner_; }
   int chosen_mark() const { return mark_sel_; }
   int slice_selection() const { return slice_sel_; }
@@ -91,7 +100,9 @@ class InstrumentView {
     bool opens = false;                         // A opens another screen: "..." after the name
   };
   std::vector<Row> rows();
-  int draw_help(Canvas& c, const Rect& r, const std::string& text);
+  int draw_help(Canvas& c, const Rect& r, const std::string& text, const std::vector<std::string>& all);
+  static constexpr int kHelpLines = 4;  // the most an explanation may take
+  std::string help_overflow_;  // the first explanation that needed more lines, if any
   std::vector<Row> current_rows() { return recorder_open_ ? recorder_rows() : rows(); }
   Row param_row(ParamId id, const char* label = nullptr);
   void slice_rows(std::vector<Row>& out, const std::function<void(const std::function<void(Track&)>&)>& change);
@@ -118,6 +129,10 @@ class InstrumentView {
   // the y below it.
   int draw_sampler_heading(Canvas& c, const Rect& r, const Track& t);
   void draw_kit(Canvas& c, const Rect& r, const Track& t);
+  // The sixteen pads in `r`, pad 1 at the bottom left; `chosen` bracketed; `big`: the kit editor's.
+  void draw_pads(Canvas& c, const Rect& r, const Track& t, int chosen, bool big);
+  Rect pad_cell(const Rect& grid, int i) const;
+  Rect kit_grid_;  // where the Sound page last drew its pads
   void draw_macro(Canvas& c, const Rect& r, const Track& t);
   void draw_zones(Canvas& c, const Rect& r, const Track& t);
   // While the amp envelope's settings are chosen: its shape, the selected stage marked.
@@ -188,6 +203,30 @@ class InstrumentView {
   int slice_play_from_ = 0, slice_play_to_ = 0;
   int drag_slice_ = -1;                   // the pointer is moving this slice's start (-2: panning)
 
+  // The kit editor (Edit kit, KitEditor.cpp): a kit's sixteen pads across the screen, pad 1 at the
+  // bottom left. The d-pad chooses a pad, Y plays it, A chooses its sample, X opens its settings,
+  // B goes back; Select + Y copies a pad and Select + R pastes it.
+  void open_kit_editor(int pad);  // -1: on the pad chosen last
+  void close_kit_editor();
+  void kit_input();
+  void kit_tick();
+  void kit_panel();
+  std::vector<Hint> kit_hints() const;
+  void draw_kit_editor(Canvas& c, const Rect& r);
+  void pointer_kit(const Gesture& g);
+  void play_pad(int i);
+  void choose_pad_sample(int i);
+  // `path` into pad i, and the samples after it in its folder (by name) into the pads after i.
+  void fill_pads(int i, const std::string& path);
+  std::vector<InspectorField> pad_fields(int i);  // the pad's settings, as its panel lists them
+  bool kit_open_ = false;
+  Rect kit_editor_grid_;
+  bool kit_clip_full_ = false;  // a pad copied (Select + Y)
+  KitSlot kit_clip_;
+  std::shared_ptr<const SampleData> kit_wave_;  // the chosen pad's sample, and its peaks
+  int kit_wave_w_ = 0;
+  std::vector<float> kit_peaks_;
+
   // The sample editor (Edit sample, SampleEditor.cpp): a Sampler's sample across the whole screen,
   // to set Start, End and the loop, find a loop, and make an edited copy (normalized, cropped,
   // faded). Left/Right choose a point, A held + Left/Right moves it, Up/Down zoom, Y plays (and
@@ -254,6 +293,11 @@ class InstrumentView {
   std::string dir_;                      // absolute, ends with '/'
   std::vector<Platform::DirEntry> entries_;  // starts with ".." ("Up a folder") below the root
   bool list_browser_dir(const std::string& dir, const std::string& select);  // false: unreadable
+  // The folder a file was last chosen from (samples and presets each have their own; kept in the
+  // settings): absolute, or empty. Listed first as "Last folder: ..." wherever the browser is
+  // somewhere else, and selected when the browser opens, so it's one press back there.
+  std::string last_browse_dir() const;
+  static constexpr const char* kLastFolderEntry = "\x01last";  // its entry's name
   int bsel_ = 0, btop_ = 0;
   std::function<void(const std::string&)> on_pick_;
   std::shared_ptr<const SampleData> preview_;

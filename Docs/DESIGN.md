@@ -474,6 +474,32 @@ plus 4 **modulator** slots.
   - Sample and slice editors: **A + L + Left/Right** moves the point or cut exactly one sample, not
     snapped to a zero crossing (ten with R too), for sample-level adjustments; without L moves still
     snap.
+- *As built (2026-12-13, after 0.9.8):* **Saving a preset again keeps its name.** A track remembers
+  the sound preset or kit last saved or loaded on it (`Track::sound_preset`, track chunk version 20;
+  the factory kit isn't remembered), and the save box starts from that name rather than the
+  track's, so re-saving an edited kit is A, A (and A to replace the file). Saving sets it the way a
+  song's name is set: not an undoable edit, but autosaved.
+- *As built (2026-12-13, after 0.9.8):* **The kit editor** (`src/app/KitEditor.cpp`). A kit's Sound
+  page lost its Slot rows (Slot, Slot sample, Record into slot, Slot tune/level/pan, Choke group,
+  Slot attack/decay, the three Slot sends) for one **Edit kit...** row; it keeps the kit-wide rows.
+  The editor shows the sixteen pads large on the left, pad 1 at the bottom left as on drum machines
+  (the Sound page's picture now agrees), each with its number, note and sample name, lit while it
+  sounds (`Engine::sounding_zones` reports a kit's pads); on the right the chosen pad's sample, its
+  waveform (which gives way on small screens) and its settings. D-pad: the pad (stopping at the
+  edges); Y plays it; A its sample (the browser); X the pad's panel (Sample, Record, Tune, Level,
+  Pan, Choke group, Attack, Decay, Reverb, Delay, Chorus, Fill from a folder, Clear this pad; Y
+  plays the pad while it's open); B back; Select + Y / Select + R copy and paste a whole pad.
+  **Fill from a folder**: the sample chosen goes into the pad and the samples after it in its folder
+  (by name, as the browser lists them) into the pads after it, up to pad 16, as one undo step; only
+  the samples change. Tapping a pad on the Sound page opens the editor on it (the pads' hit areas
+  now come from where they were drawn). Side panels gained a one-line explanation per row
+  (`InspectorField::help`), drawn as the Sound page's is.
+- *As built (2026-12-13, after 0.9.8):* **Last folder in the file browser.** The browser opens on
+  the current sample's folder, as before; when a file was last chosen from another folder, the
+  list's first row is "Last folder: <name>", selected on opening, so building a kit from one's own
+  folder is A, A per slot instead of navigating there each time. Samples and library presets each
+  remember their own (settings.txt: browse.samples, browse.presets; relative to the data folder
+  when inside it). The row is left out when the browser is already there or the folder is gone.
 - **Factory kit (2026-11-15):** 22 drum samples recorded for the app from an analog drum machine
   (kicks, snares, claps, hats, toms, cymbals, cowbell, FM percussion), in `assets/factory/` as 16-bit
   48 kHz mono WAVs named by note ("36 Kick.wav"). They're built into the binary

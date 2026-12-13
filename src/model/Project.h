@@ -350,6 +350,9 @@ struct PluginSettings {
 
 struct Track {
   std::string name;
+  // The sound preset or kit last saved or loaded on this track, by name: saving again starts from
+  // it (track chunk version 20). Empty: none, or the factory kit.
+  std::string sound_preset;
   uint32_t colour = 0;  // index into the theme's track colours, kept when the track moves
   InstrumentType instrument = InstrumentType::Macro;
   int voices = 1;  // 0: legato (one voice; touching or overlapping notes slur, see voices_label())

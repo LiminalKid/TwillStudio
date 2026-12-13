@@ -2408,9 +2408,11 @@ struct UiDriver {
   twill::NullPlatform platform;
   twill::App app{platform};
   twill::Canvas canvas;
-  explicit UiDriver(bool no_audio = false) {
+  explicit UiDriver(bool no_audio = false) : UiDriver(1024, 768, 2, no_audio) {}
+  // A screen of another size (and UI scale, as Sdl2Platform picks: 1.5 at 640x480).
+  UiDriver(int w, int h, float scale, bool no_audio = false) : platform(w, h, scale) {
     platform.audio_fails = no_audio;
-    canvas.resize(1024, 768);
+    canvas.resize(w, h);
     // Start on the fixed test song, as if it had been autosaved.
     platform.write_file(twill::App::kAutosaveName, twill::save_project(ui_test_song::make()));
     app.start();
@@ -3268,13 +3270,136 @@ void test_ui_kit_has_no_envelope() {
   t.sampler.mode = twill::SamplerMode::Kit;
   ui.app.history().change_track(0, t);
   ui.step(0);
-  CHECK(ui.app.instrument().find_row("Slot attack") >= 0 && ui.app.instrument().find_row("Slot decay") >= 0);
+  // The drums' own settings are in the kit editor; the Sound page has the kit-wide ones.
+  CHECK(ui.app.instrument().find_row("Edit kit") >= 0 && ui.app.instrument().find_row("Slot") < 0 &&
+        ui.app.instrument().find_row("Slot decay") < 0);
   for (const char* gone : {"Attack", "Decay", "Sustain", "Release"})
     CHECK_MSG(ui.app.instrument().find_row(gone) < 0, "%s on a kit", gone);
   t.sampler.mode = twill::SamplerMode::Single;
   ui.app.history().change_track(0, t);
   ui.step(0);
-  CHECK(ui.app.instrument().find_row("Attack") >= 0 && ui.app.instrument().find_row("Slot attack") < 0);
+  CHECK(ui.app.instrument().find_row("Attack") >= 0 && ui.app.instrument().find_row("Edit kit") < 0);
+}
+
+// The kit editor (Edit kit on a kit's Sound page): the d-pad goes round the pads as drawn, pad 1
+// at the bottom left; X's panel changes the chosen pad; Select + Y and Select + R copy a pad and
+// paste it; A chooses a pad's sample; B goes back. Tapping a pad on the Sound page opens it there.
+void test_ui_kit_editor() {
+  UiDriver ui;
+  ui.app.show(twill::App::View::Instrument);
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Kit;
+  t.sampler.kit[0].sample = "samples/Factory/36 Kick.wav";
+  t.sampler.kit[1].sample = "samples/Factory/38 Snare.wav";
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  twill::InstrumentView& iv = ui.app.instrument();
+  const twill::SamplerSettings& sm = ui.app.project().tracks[0].sampler;
+  CHECK(iv.find_row("Polyphony per drum") >= 0 && iv.find_row("Polyphony per drum") < iv.find_row("Edit kit"));
+  const int r = iv.find_row("Edit kit");
+  for (int k = 0; k < 40 && iv.selection() != r; ++k) ui.tap(iv.selection() < r ? twill::kDown : twill::kUp);
+  ui.tap(twill::kA);
+  CHECK(iv.kit_open() && iv.kit_pad() == 0);
+  // Up a row is four pads on; the edges stop it.
+  ui.tap(twill::kUp);
+  CHECK_MSG(iv.kit_pad() == 4, "%d", iv.kit_pad());
+  ui.tap(twill::kRight);
+  ui.tap(twill::kDown);
+  CHECK(iv.kit_pad() == 1);
+  ui.tap(twill::kDown);
+  ui.tap(twill::kLeft);
+  ui.tap(twill::kLeft);
+  CHECK(iv.kit_pad() == 0);
+  ui.tap(twill::kUp, 0, 5);
+  CHECK(iv.kit_pad() == 12);
+  ui.tap(twill::kDown, 0, 3);
+  // The panel: Tune up a semitone on pad 1. Y plays the pad from it.
+  ui.tap(twill::kX);
+  CHECK(ui.app.inspector_open() && ui.app.inspector_title() == "Pad 1 (C2)");
+  int tune = -1;
+  for (size_t i = 0; i < ui.app.inspector_fields().size(); ++i)
+    if (ui.app.inspector_fields()[i].label == "Tune") tune = int(i);
+  CHECK(tune >= 0 && !ui.app.inspector_fields()[size_t(tune)].help.empty());
+  ui.app.select_inspector_row(tune);
+  ui.tap(twill::kRight);
+  CHECK(sm.kit[0].tune == 1);
+  ui.tap(twill::kX);
+  CHECK(!ui.app.inspector_open() && iv.kit_open());
+  // Pad 1 copied onto pad 3, then undone.
+  ui.tap(twill::kY, twill::kSelect);
+  ui.tap(twill::kRight, 0, 2);
+  ui.tap(twill::kR, twill::kSelect);
+  CHECK(sm.kit[2] == sm.kit[0]);
+  ui.tap(twill::kB, twill::kSelect);
+  CHECK(sm.kit[2].sample.empty() && iv.kit_open());
+  // A: pad 2's sample, from the browser (which opens on the one it has).
+  ui.tap(twill::kLeft);
+  ui.tap(twill::kA);
+  CHECK(iv.browsing());
+  ui.tap(twill::kUp);  // 37 FM Perc, before 38 Snare
+  ui.tap(twill::kA);
+  CHECK(ui.wait_for_loads());
+  CHECK_MSG(sm.kit[1].sample == "samples/Factory/37 FM Perc.wav", "%s", sm.kit[1].sample.c_str());
+  CHECK(!iv.browsing() && iv.kit_open());
+  ui.tap(twill::kB);
+  CHECK(!iv.kit_open());
+  // A pad tapped on the Sound page: the editor, on that pad.
+  ui.step(0);
+  ui.click(iv.kit_pad_rect(5));
+  CHECK_MSG(iv.kit_open() && iv.kit_pad() == 5, "%d %d", int(iv.kit_open()), iv.kit_pad());
+  // Another track, not a kit: put away.
+  ui.tap(twill::kB);
+  ui.tap(twill::kA);
+  CHECK(iv.kit_open());
+  ui.tap(twill::kDown, twill::kSelect);
+  CHECK(!iv.kit_open());
+}
+
+// Fill from a folder (the kit editor's pad panel): the sample chosen goes into the pad, and those
+// after it in its folder into the pads after, stopping at pad 16; one undo step.
+void test_ui_kit_fill_from_folder() {
+  UiDriver ui;
+  for (int i = 0; i < 6; ++i) {
+    char name[64];
+    std::snprintf(name, sizeof name, "samples/Mine/m%d.wav", i);
+    ui.platform.write_file(name, sine_wav(48000, 1, 0.05f));
+  }
+  ui.platform.write_file("samples/Mine/notes.txt", {'h', 'i'});
+  ui.app.show(twill::App::View::Instrument);
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Kit;
+  t.sampler.kit[12].sample = "samples/Factory/36 Kick.wav";
+  t.sampler.kit[13].sample = "samples/Mine/m2.wav";
+  t.sampler.kit[13].tune = 3;
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  twill::InstrumentView& iv = ui.app.instrument();
+  const twill::SamplerSettings& sm = ui.app.project().tracks[0].sampler;
+  const int r = iv.find_row("Edit kit");
+  for (int k = 0; k < 40 && iv.selection() != r; ++k) ui.tap(iv.selection() < r ? twill::kDown : twill::kUp);
+  ui.tap(twill::kA);
+  ui.tap(twill::kUp, 0, 3);
+  ui.tap(twill::kRight);  // pad 14
+  CHECK(iv.kit_pad() == 13);
+  ui.tap(twill::kX);
+  int fill = -1;
+  for (size_t i = 0; i < ui.app.inspector_fields().size(); ++i)
+    if (ui.app.inspector_fields()[i].label == "Fill from a folder") fill = int(i);
+  CHECK(fill >= 0);
+  ui.app.select_inspector_row(fill);
+  ui.tap(twill::kA);  // the browser, in Mine/, on m2
+  CHECK(iv.browsing() && !ui.app.inspector_open());
+  ui.tap(twill::kDown);  // m3
+  ui.tap(twill::kA);
+  CHECK(!iv.browsing() && iv.kit_open());
+  CHECK_MSG(sm.kit[13].sample == "samples/Mine/m3.wav" && sm.kit[14].sample == "samples/Mine/m4.wav" &&
+                sm.kit[15].sample == "samples/Mine/m5.wav",
+            "%s %s %s", sm.kit[13].sample.c_str(), sm.kit[14].sample.c_str(), sm.kit[15].sample.c_str());
+  CHECK(sm.kit[12].sample == "samples/Factory/36 Kick.wav" && sm.kit[13].tune == 3);  // only samples change
+  ui.tap(twill::kB, twill::kSelect);
+  CHECK(sm.kit[13].sample == "samples/Mine/m2.wav" && sm.kit[14].sample.empty() && sm.kit[15].sample.empty());
 }
 
 // The slice editor (Edit slices on a Slicer's Sound page): Left/Right choose a slice, A held +
@@ -3735,13 +3860,92 @@ void test_ui_browser_bundles() {
   if (ui.app.notice_open()) ui.tap(twill::kA);
   ui.tap(twill::kA);     // the browser again: in Libs/, on Piano
   ui.tap(twill::kUp);    // Museum
-  ui.tap(twill::kA);     // inside: [Up a folder], A Lead (selected), B Bass; no Samples/ or Images/
-  ui.tap(twill::kLeft);  // the top, [Up a folder]
-  ui.tap(twill::kDown);  // the first entry: A Lead (were the folders listed, Images/ would come first)
+  ui.tap(twill::kA);     // inside: [Last folder: Libs], [Up a folder], A Lead (selected), B Bass; no Samples/ or Images/
+  ui.tap(twill::kLeft);  // the top, [Last folder: Libs]
+  ui.tap(twill::kDown, 0, 2);  // the first entry: A Lead (were the folders listed, Images/ would come first)
   ui.tap(twill::kA);
   CHECK(ui.wait_for_loads());
   CHECK_MSG(ui.app.project().tracks[0].sampler.preset == "samples/Libs/Museum.dsbundle/A Lead.dspreset", "%s",
             ui.app.project().tracks[0].sampler.preset.c_str());
+}
+
+// The Sound page's explanations fit the band (four lines at most) on every page, at the screen
+// sizes handhelds have: every synth engine, each sampler mode, MIDI out, and the modulators' rows.
+void test_sound_help_fits() {
+  struct Size { int w, h; float scale; };
+  for (Size sz : {Size{1024, 768, 2}, Size{640, 480, 1.5f}, Size{720, 720, 1.75f}}) {
+    UiDriver ui(sz.w, sz.h, sz.scale);
+    ui.app.show(twill::App::View::Instrument);
+    auto check = [&](const char* what) {
+      ui.step(0);
+      ui.app.invalidate_all();
+      ui.step(0);
+      CHECK_MSG(ui.app.instrument().help_overflow().empty(), "%dx%d, %s: \"%s\"", sz.w, sz.h, what,
+                ui.app.instrument().help_overflow().c_str());
+    };
+    twill::Track t = ui.app.project().tracks[0];
+    t.mods[0].type = twill::ModType::Lfo;
+    t.mods[1].type = twill::ModType::Envelope;
+    t.voices = 1;
+    t.instrument = twill::InstrumentType::Macro;
+    for (int e = 0; e < twill::PlaitsVoice::kNumEngines; ++e) {
+      t.macro.engine = e;
+      for (int amp = 0; amp < 2; ++amp) {
+        t.tone.amp_mode = amp;
+        ui.app.history().change_track(0, t);
+        check(twill::PlaitsVoice::engine_name(e));
+      }
+    }
+    t.instrument = twill::InstrumentType::Sampler;
+    t.sampler.sample = "samples/Factory/36 Kick.wav";
+    t.sampler.loop = twill::LoopMode::Forward;
+    for (twill::SamplerMode m : {twill::SamplerMode::Single, twill::SamplerMode::Slice, twill::SamplerMode::Kit,
+                                 twill::SamplerMode::Multi}) {
+      t.sampler.mode = m;
+      ui.app.history().change_track(0, t);
+      check("sampler");
+    }
+    t.instrument = twill::InstrumentType::MidiOut;
+    ui.app.history().change_track(0, t);
+    check("MIDI out");
+  }
+}
+
+// The browser remembers the folder a sample was last chosen from: opened elsewhere (on a factory
+// sample, say), its first row is "Last folder", selected, so A goes straight back there.
+void test_ui_browser_last_folder() {
+  UiDriver ui;
+  for (int i = 0; i < 3; ++i) {
+    char name[64];
+    std::snprintf(name, sizeof name, "samples/Mine/m%d.wav", i);
+    ui.platform.write_file(name, sine_wav(48000, 1, 0.05f));
+  }
+  ui.tap(twill::kLeft, twill::kSelect);
+  ui.tap(twill::kLeft, twill::kSelect);  // sound view
+  for (int i = 0; i < 3; ++i) ui.tap(twill::kRight);  // Sampler
+  ui.tap(twill::kDown, 0, 4);  // Sample
+  ui.tap(twill::kA);     // samples/: [Up a folder], Factory/ (selected), Mine/
+  ui.tap(twill::kDown);
+  ui.tap(twill::kA);     // Mine/
+  ui.tap(twill::kDown);  // m1
+  ui.tap(twill::kA);
+  CHECK(ui.app.project().tracks[0].sampler.sample == "samples/Mine/m1.wav");
+  CHECK_MSG(ui.app.setting("browse.samples") == "samples/Mine/", "%s", ui.app.setting("browse.samples").c_str());
+  // Another sample, from elsewhere (as a kit's next slot holds a factory sound).
+  twill::Track t = ui.app.project().tracks[0];
+  t.sampler.sample = "samples/Factory/36 Kick.wav";
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  ui.tap(twill::kA);     // the browser in Factory/, on [Last folder: Mine]
+  CHECK(ui.app.instrument().browser_selection() == 0);
+  ui.tap(twill::kA);     // Mine/, on its first sample
+  ui.tap(twill::kDown, 0, 2);
+  ui.tap(twill::kA);
+  CHECK_MSG(ui.app.project().tracks[0].sampler.sample == "samples/Mine/m2.wav", "%s",
+            ui.app.project().tracks[0].sampler.sample.c_str());
+  // In the last folder itself, no row for it: the selection is on the sample, as before.
+  ui.tap(twill::kA);
+  CHECK(ui.app.instrument().browser_selection() == 3);  // [Up a folder], m0, m1, m2
 }
 
 // The browser: Left to the top of the list, Right to the end, R + Up/Down ten at a time.
@@ -3839,6 +4043,7 @@ void test_sound_preset_file() {
   twill::Track want;
   twill::copy_sound(src, want);
   want.name = "Crunchy Kit";
+  want.sound_preset = "Crunchy Kit";  // what saving it again offers
   CHECK(got == want);  // the sound, and none of the mix (level, pan, sends at their defaults)
   // Onto another track: its mix and name stay.
   twill::Track dest = p.tracks[0];
@@ -3917,6 +4122,38 @@ void test_ui_sound_presets() {
   ui.tap(twill::kA);
   ui.tap(twill::kA);
   CHECK(ui.platform.files.count("kits/" + ui.app.project().tracks[0].name + ".twillkit") == 1);
+  // A kit loaded, changed and saved again: the name box starts from the kit's name, not the
+  // track's, so it's A, A (and A again to replace it). Kept in the project file.
+  {
+    twill::Track k = ui.app.project().tracks[0];
+    k.sampler.kit[0].tune = 5;
+    ui.platform.write_file("kits/Alexis HR-16.twillkit", twill::save_sound(k, "Alexis HR-16"));
+  }
+  ui.tap(twill::kUp);    // Load a kit
+  ui.tap(twill::kA);     // the list: Factory kit, then the saved kits by name
+  ui.tap(twill::kDown);  // Alexis HR-16
+  ui.tap(twill::kA);
+  CHECK_MSG(ui.app.project().tracks[0].sound_preset == "Alexis HR-16" && ui.app.project().tracks[0].sampler.kit[0].tune == 5,
+            "\"%s\"", ui.app.project().tracks[0].sound_preset.c_str());
+  CHECK(ui.app.project().tracks[0].name != "Alexis HR-16");  // a name chosen for the track stays
+  ui.tap(twill::kB);     // the list stays up, to try another: closed
+  t = ui.app.project().tracks[0];
+  t.sampler.kit[1].tune = -3;
+  ui.app.history().change_track(0, t);
+  ui.tap(twill::kDown);  // Save the kit
+  ui.tap(twill::kA);
+  ui.tap(twill::kA);     // asks before replacing it
+  ui.tap(twill::kA);
+  {
+    twill::Track back;
+    std::string err;
+    const std::vector<uint8_t>& f = ui.platform.files["kits/Alexis HR-16.twillkit"];
+    CHECK(twill::load_sound(f.data(), f.size(), back, err) && back.sampler.kit[1].tune == -3);
+  }
+  twill::Project p2;
+  std::string err;
+  const std::vector<uint8_t> bytes = twill::save_project(ui.app.project());
+  CHECK(twill::load_project(bytes.data(), bytes.size(), p2, err) && p2.tracks[0].sound_preset == "Alexis HR-16");
 }
 
 // A sample the project stops using is freed once the engine has let go of it, and comes back when
@@ -6805,6 +7042,9 @@ int main(int argc, char** argv) {
       {"ui_pick_multisample", test_ui_pick_multisample},
       {"sfz_reader", test_sfz_reader},
       {"ui_browser_jumps", test_ui_browser_jumps},
+      {"ui_kit_editor", test_ui_kit_editor},
+      {"ui_kit_fill_from_folder", test_ui_kit_fill_from_folder},
+      {"ui_browser_last_folder", test_ui_browser_last_folder},
       {"sfz_playing", test_sfz_playing},
       {"app_multisample", test_app_multisample},
       {"dspreset_reader", test_dspreset_reader},
@@ -6951,6 +7191,7 @@ int main(int argc, char** argv) {
       {"loop_finder", test_loop_finder},
       {"glide_time", test_glide_time},
       {"sound_help", test_sound_help},
+      {"sound_help_fits", test_sound_help_fits},
       {"ui_arrange_make_unique", test_ui_arrange_make_unique},
       {"ui_arrange_unlink_keys", test_ui_arrange_unlink_keys},
       {"macro_steps_match_names", test_macro_steps_match_names},

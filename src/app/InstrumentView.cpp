@@ -402,134 +402,13 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       }
       out.push_back(param_row(kParamReverse));
     } else {
-      Row slot;
-      slot.label = "Slot";
-      slot.value = [this] {
-        return std::to_string(kit_slot_ + 1) + "  (" + note_name(kKitFirstNote + kit_slot_) + ")";
-      };
-      slot.fraction = [this] { return kit_slot_ / float(kKitSlots - 1); };
-      slot.adjust = [this](int step, bool coarse) {
-        kit_slot_ = std::max(0, std::min(kKitSlots - 1, kit_slot_ + step * (coarse ? 4 : 1)));
-      };
-      out.push_back(slot);
-      const int k = kit_slot_;
-      Row ss;
-      ss.label = "Slot sample";
-      ss.value = [&app, track, k] {
-        const std::string& s = app.project().tracks[size_t(track)].sampler.kit[k].sample;
-        return s.empty() ? std::string("(empty: press A)") : file_name(s);
-      };
-      ss.opens = true;  // shown with "..."
-      ss.press = [this, change, &app, track, k] {
-        const std::string cur = app.project().tracks[size_t(track)].sampler.kit[k].sample;
-        open_browser([change, k](const std::string& path) { change([&](Track& tr) { tr.sampler.kit[k].sample = path; }); }, cur);
-      };
-      ss.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].sample.clear(); }); };
-      out.push_back(ss);
-      if (app.platform().capture_available()) {
-        Row rec;
-        rec.label = "Record into slot";
-        rec.value = [] { return std::string("press A"); };
-        rec.opens = true;  // shown with "..."
-        rec.press = [this, k] { open_recorder(k); };
-        out.push_back(rec);
-      }
-      struct SlotField {
-        const char* label;
-        float KitSlot::*member;
-        float lo, hi, step;
-      };
-      for (SlotField f : {SlotField{"Slot tune", &KitSlot::tune, -24, 24, 1},
-                          SlotField{"Slot level", &KitSlot::level, 0, 1, 0.02f},
-                          SlotField{"Slot pan", &KitSlot::pan, -1, 1, 0.05f}}) {
-        Row r;
-        r.label = f.label;
-        r.value = [&app, track, k, f] {
-          float v = app.project().tracks[size_t(track)].sampler.kit[k].*(f.member);
-          char b[24];
-          if (f.member == &KitSlot::tune) std::snprintf(b, sizeof b, "%+.0f st", v);
-          else if (f.member == &KitSlot::pan) std::snprintf(b, sizeof b, "%+.0f", v * 100);
-          else std::snprintf(b, sizeof b, "%.0f%%", v * 100);
-          return std::string(b);
-        };
-        r.fraction = [&app, track, k, f] {
-          return (app.project().tracks[size_t(track)].sampler.kit[k].*(f.member) - f.lo) / (f.hi - f.lo);
-        };
-        r.adjust = [change, k, f](int step, bool coarse) {
-          change([&](Track& tr) {
-            float& v = tr.sampler.kit[k].*(f.member);
-            v = std::max(f.lo, std::min(f.hi, v + step * f.step * (coarse ? (f.member == &KitSlot::tune ? 12 : 5) : 1)));
-          });
-        };
-        out.push_back(r);
-      }
-      Row choke;
-      choke.label = "Choke group";
-      choke.value = [&app, track, k] {
-        int g = app.project().tracks[size_t(track)].sampler.kit[k].choke;
-        return g ? std::to_string(g) : std::string("None");
-      };
-      choke.adjust = [change, k](int step, bool) {
-        change([&](Track& tr) { tr.sampler.kit[k].choke = std::max(0, std::min(4, tr.sampler.kit[k].choke + step)); });
-      };
-      out.push_back(choke);
-      // This drum's envelope: a fade-in, and how long it rings (a kit has no envelope of its own).
-      Row attack;
-      attack.label = "Slot attack";
-      attack.value = [&app, track, k] {
-        return format_param(kParamAttack, app.project().tracks[size_t(track)].sampler.kit[k].attack);
-      };
-      attack.fraction = [&app, track, k] { return app.project().tracks[size_t(track)].sampler.kit[k].attack; };
-      attack.adjust = [change, k](int step, bool coarse) {
-        change([&](Track& tr) {
-          float& v = tr.sampler.kit[k].attack;
-          v = std::max(0.0f, std::min(1.0f, v + step * (coarse ? 0.1f : 0.02f)));
-        });
-      };
-      attack.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].attack = 0; }); };
-      out.push_back(attack);
-      Row decay;
-      decay.label = "Slot decay";
-      decay.value = [&app, track, k] {
-        const float secs = kit_decay_seconds(app.project().tracks[size_t(track)].sampler.kit[k].decay);
-        if (secs <= 0) return std::string("Full");
-        char b[24];
-        if (secs < 1) std::snprintf(b, sizeof b, "%.0f ms", secs * 1000);
-        else std::snprintf(b, sizeof b, "%.1f s", secs);
-        return std::string(b);
-      };
-      decay.fraction = [&app, track, k] { return app.project().tracks[size_t(track)].sampler.kit[k].decay; };
-      decay.adjust = [change, k](int step, bool coarse) {
-        change([&](Track& tr) {
-          float& v = tr.sampler.kit[k].decay;
-          v = std::max(0.0f, std::min(1.0f, v + step * (coarse ? 0.1f : 0.02f)));
-        });
-      };
-      decay.reset = [change, k] { change([k](Track& tr) { tr.sampler.kit[k].decay = 1; }); };
-      out.push_back(decay);
-      // This drum's own sends, on top of the track's (the Mix screen's): a snare to the reverb, say.
-      for (SlotField f : {SlotField{"Slot reverb", &KitSlot::send_reverb, 0, 1, 0.02f},
-                          SlotField{"Slot delay", &KitSlot::send_delay, 0, 1, 0.02f},
-                          SlotField{"Slot chorus", &KitSlot::send_chorus, 0, 1, 0.02f}}) {
-        Row r;
-        r.label = f.label;
-        r.value = [&app, track, k, f] {
-          const float v = app.project().tracks[size_t(track)].sampler.kit[k].*(f.member);
-          if (v <= 0) return std::string("Off");
-          char b[24];
-          std::snprintf(b, sizeof b, "%.0f%%", v * 100);
-          return std::string(b);
-        };
-        r.fraction = [&app, track, k, f] { return app.project().tracks[size_t(track)].sampler.kit[k].*(f.member); };
-        r.adjust = [change, k, f](int step, bool coarse) {
-          change([&](Track& tr) {
-            float& v = tr.sampler.kit[k].*(f.member);
-            v = std::max(f.lo, std::min(f.hi, v + step * f.step * (coarse ? 5 : 1)));
-          });
-        };
-        r.reset = [change, k, f] { change([k, f](Track& tr) { tr.sampler.kit[k].*(f.member) = 0; }); };
-        out.push_back(r);
-      }
+      // A kit's drums are edited on a screen of their own: the pads, and each one's settings.
+      Row edit;
+      edit.label = "Edit kit";
+      edit.value = [] { return std::string("press A"); };
+      edit.opens = true;  // shown with "..."
+      edit.press = [this] { open_kit_editor(-1); };
+      out.push_back(edit);
     }
     if (t.sampler.mode != SamplerMode::Kit)  // a kit's drums each have their own (Slot attack, Slot decay)
       for (ParamId id : {kParamAttack, kParamDecayTime, kParamSustain, kParamRelease}) out.push_back(param_row(id));
@@ -692,6 +571,7 @@ void InstrumentView::open_browser(std::function<void(const std::string&)> on_pic
     }
   }
   if (!list_browser_dir(dir, select)) list_browser_dir(p.data_dir(), "");
+  if (!entries_.empty() && entries_[0].name == kLastFolderEntry) bsel_ = btop_ = 0;  // one press back there
   browser_open_ = true;
   app_.invalidate_all();
 }
@@ -731,14 +611,28 @@ bool InstrumentView::list_browser_dir(const std::string& dir, const std::string&
     return a.is_dir != b.is_dir ? a.is_dir : a.name < b.name;
   });
   if (dir != "/") kept.insert(kept.begin(), Platform::DirEntry{"..", true});
+  const std::string last = last_browse_dir();
+  std::vector<Platform::DirEntry> probe;
+  if (!last.empty() && last != dir && p.list_dir(last.c_str(), probe))
+    kept.insert(kept.begin(), Platform::DirEntry{kLastFolderEntry, true});
   dir_ = dir;
   entries_ = std::move(kept);
   bsel_ = btop_ = 0;
   for (size_t i = 0; i < entries_.size(); ++i)
     if (!select.empty() && entries_[i].name == select) bsel_ = int(i);
-  // Otherwise the first real entry, so A doesn't go straight back up.
-  if (select.empty() && entries_.size() > 1 && entries_[0].name == "..") bsel_ = 1;
+  // Otherwise the first real entry, so A doesn't go straight back up (or to the last folder).
+  if (select.empty())
+    while (bsel_ + 1 < int(entries_.size()) && (entries_[size_t(bsel_)].name == ".." || entries_[size_t(bsel_)].name == kLastFolderEntry))
+      ++bsel_;
   return true;
+}
+
+std::string InstrumentView::last_browse_dir() const {
+  std::string d = app_.setting(browse_ == Browse::Presets ? "browse.presets" : "browse.samples");
+  if (d.empty()) return d;
+  if (d[0] != '/') d = app_.platform().data_dir() + d;  // kept relative to the data folder
+  if (d.back() != '/') d += '/';
+  return d;
 }
 
 void InstrumentView::close_browser() {
@@ -762,7 +656,10 @@ void InstrumentView::browser_choose(int entry, bool preview) {
   if (entry < 0 || entry >= int(entries_.size())) return;
   const Platform::DirEntry e = entries_[size_t(entry)];  // a copy: going to a folder replaces the list
   if (e.is_dir) {
-    if (!preview) e.name == ".." ? browser_up() : browser_go(dir_ + e.name + "/", "");
+    if (preview) return;
+    if (e.name == kLastFolderEntry) browser_go(last_browse_dir(), "");
+    else if (e.name == "..") browser_up();
+    else browser_go(dir_ + e.name + "/", "");
     return;
   }
   std::string full = dir_ + e.name;
@@ -770,8 +667,12 @@ void InstrumentView::browser_choose(int entry, bool preview) {
   const std::string data = app_.platform().data_dir();
   std::string path = full.compare(0, data.size(), data) == 0 ? full.substr(data.size()) : full;
   std::string err;
+  // Where it came from, for "Last folder" next time (relative to the data folder when inside it).
+  const std::string from = dir_.compare(0, data.size(), data) == 0 ? dir_.substr(data.size()) : dir_;
+  const char* last_key = browse_ == Browse::Presets ? "browse.presets" : "browse.samples";
   if (browse_ == Browse::Presets) {
     if (!preview) {
+      app_.set_setting(last_key, from);
       on_pick_(path);  // loads, and says if it can't
       close_browser();
     }
@@ -782,6 +683,7 @@ void InstrumentView::browser_choose(int entry, bool preview) {
   } else if (!app_.load_sample(path, &err)) {
     app_.message(err);
   } else {
+    app_.set_setting(last_key, from);
     on_pick_(path);
     close_browser();
   }
@@ -820,6 +722,7 @@ void InstrumentView::handle_input() {
   if (recorder_open_) return recorder_input();
   if (slices_open_) return slices_input();
   if (sample_open_) return sample_input();
+  if (kit_open_) return kit_input();
 #if TWILL_PLUGINS
   if (plugins_open_) return plugins_input();
 #endif
@@ -865,6 +768,7 @@ std::vector<Hint> InstrumentView::hints() const {
   }
   if (slices_open_) return slices_hints();
   if (sample_open_) return sample_hints();
+  if (kit_open_ && !browser_open_) return kit_hints();
   if (browser_open_)
     return {{"A", "open/pick"}, {"Y", "listen"}, {"B", "up a folder"}, {"X", "cancel"}, {"Left/Right", "top/end"},
             {"R+Up/Down", "by 10"}};
@@ -875,6 +779,7 @@ std::vector<Hint> InstrumentView::hints() const {
 void InstrumentView::tick() {
   if (slices_open_) slices_tick();
   if (sample_open_) sample_tick();
+  if (kit_open_) kit_tick();
   if (recorder_open_ && recorder_) {
     // The track it records into is gone or another is shown: put away.
     if (app_.track() != rec_track_ || rec_track_ >= int(app_.project().tracks.size())) {
@@ -911,7 +816,8 @@ void InstrumentView::tick() {
   // A multisample's zone map lights the zones sounding: redrawn when they change.
   const Track& t = app_.project().tracks[size_t(app_.track())];
   std::vector<int> now;
-  if (!browser_open_ && t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Multi)
+  if (!browser_open_ && t.instrument == InstrumentType::Sampler &&
+      (t.sampler.mode == SamplerMode::Multi || t.sampler.mode == SamplerMode::Kit))
     app_.engine().sounding_zones(app_.track(), now);
   std::sort(now.begin(), now.end());
   now.erase(std::unique(now.begin(), now.end()), now.end());
@@ -932,6 +838,7 @@ void InstrumentView::draw(Canvas& c) {
 #endif
   if (slices_open_) return draw_slices(c, content);
   if (sample_open_) return draw_sample_editor(c, content);
+  if (kit_open_ && !recorder_open_) return draw_kit_editor(c, content);
   const Track& t = app_.project().tracks[size_t(app_.track())];
   std::vector<Row> list = current_rows();
   const Font& f = Font::get(FontFace::CondensedSemiBold, app_.u(kText));
@@ -980,9 +887,14 @@ void InstrumentView::draw(Canvas& c) {
 #if TWILL_PLUGINS
   if (t.instrument == InstrumentType::Plugin) return draw_plugin(c, pic, t);
 #endif
-  // What the chosen row does, along the bottom; the picture fits above it.
-  if (sel_ >= 0 && sel_ < int(list.size()))
-    pic.h -= draw_help(c, pic, sound_help(t, list[size_t(sel_)].label, list[size_t(sel_)].param));
+  // What the chosen row does, along the bottom; the picture fits above it. The band is as tall as
+  // the page's longest explanation, so it (and the picture) keeps still while moving between rows.
+  {
+    std::vector<std::string> texts;
+    for (const Row& row : list) texts.push_back(sound_help(t, row.label, row.param));
+    const std::string chosen = sel_ >= 0 && sel_ < int(list.size()) ? texts[size_t(sel_)] : std::string();
+    pic.h -= draw_help(c, pic, chosen, texts);
+  }
   if (t.instrument == InstrumentType::MidiOut) {
     const Font& big = Font::get(FontFace::CondensedBold, app_.u(26));
     const Font& sm = Font::get(FontFace::Regular, app_.u(kText));
@@ -1063,8 +975,6 @@ void InstrumentView::draw_macro(Canvas& c, const Rect& r, const Track& t) {
   }
 }
 
-namespace {
-
 // Text wrapped into lines no wider than `w`.
 std::vector<std::string> wrap(const Font& f, const std::string& text, float w) {
   std::vector<std::string> lines;
@@ -1088,6 +998,9 @@ std::vector<std::string> wrap(const Font& f, const std::string& text, float w) {
   if (!line.empty()) lines.push_back(line);
   return lines;
 }
+
+namespace {
+
 
 std::string seconds_text(float s) {
   char b[24];
@@ -1549,27 +1462,49 @@ void InstrumentView::draw_waveform(Canvas& c, const Rect& r, const SampleData& s
   c.stroke_rect(wave, 1, th.divider);
 }
 
-void InstrumentView::draw_kit(Canvas& c, const Rect& r, const Track& t) {
-  const Theme& th = app_.theme();
-  const Font& f = Font::get(FontFace::CondensedSemiBold, app_.u(kSmall + 1));
-  const Font& fb = Font::get(FontFace::CondensedBold, app_.u(15));
-  const float sp = 0;  // pads are narrow: no letter spacing
+Rect InstrumentView::pad_cell(const Rect& grid, int i) const {
+  // Four by four, pad 1 at the bottom left, as on drum machines: each row of four up from there.
   const int pad = int(app_.u(10)), gap = int(app_.u(6));
-  const int cols = 4, rows = 4;
-  const int cw = (r.w - 2 * pad - (cols - 1) * gap) / cols, ch = (r.h - 2 * pad - (rows - 1) * gap) / rows;
+  const int cw = (grid.w - 2 * pad - 3 * gap) / 4, ch = (grid.h - 2 * pad - 3 * gap) / 4;
+  const int col = i % 4, row = 3 - i / 4;
+  return Rect{grid.x + pad + col * (cw + gap), grid.y + pad + row * (ch + gap), cw, ch};
+}
+
+void InstrumentView::draw_kit(Canvas& c, const Rect& r, const Track& t) {
+  kit_grid_ = r;
+  draw_pads(c, r, t, kit_slot_, false);
+}
+
+void InstrumentView::draw_pads(Canvas& c, const Rect& r, const Track& t, int chosen, bool big) {
+  const Theme& th = app_.theme();
+  const Font& f = Font::get(FontFace::CondensedSemiBold, app_.u(big ? kText : kSmall + 1));
+  const Font& fb = Font::get(FontFace::CondensedBold, app_.u(big ? 17 : 15));
+  const Font& fn = Font::get(FontFace::CondensedSemiBold, app_.u(kSmall));
+  const float sp = 0;  // pads are narrow: no letter spacing
   const Color fill = th.track_fill(int(t.colour)), ink = th.track_ink(int(t.colour));
-  const int line_h = int(app_.u(13));
-  const bool numbers = ch >= int(app_.u(16)) + 2 * line_h + int(app_.u(4));
+  const Color lit = app_.track_colour(app_.track());
+  const int line_h = int(app_.u(big ? 15 : 13));
   for (int i = 0; i < kKitSlots; ++i) {
-    const int cx = r.x + pad + (i % cols) * (cw + gap), cy = r.y + pad + (i / cols) * (ch + gap);
-    Rect cell{cx, cy, cw, ch};
+    const Rect cell = pad_cell(r, i);
+    const int cx = cell.x, cy = cell.y, cw = cell.w, ch = cell.h;
+    // The kit editor always numbers its pads, giving up a name's second line if it must.
+    const bool roomy = ch >= int(app_.u(16)) + 2 * line_h + int(app_.u(4));
+    const bool numbers = big || roomy;
     const bool has = !t.sampler.kit[i].sample.empty();
-    if (has) c.fill(cell, fill);
+    const bool sounding = std::find(sounding_.begin(), sounding_.end(), i) != sounding_.end();
+    const Color text_ink = sounding ? th.background : ink;
+    if (sounding) c.fill(cell, lit);
+    else if (has) c.fill(cell, fill);
     else c.stroke_rect(cell, std::max(1, int(app_.u(1))), th.divider);
-    // The pad's number, unless the pad is too short for it and two lines of name (a small screen):
-    // then a pad with a drum shows only its name (the Slot row says the selected pad's number).
-    if (!has || numbers)
-      c.text(fb, cx + app_.u(5), cy + int(app_.u(16)), std::to_string(i + 1).c_str(), has ? ink : th.text_secondary);
+    // The pad's number (and on the big pads its note), unless the pad is too short for it and two
+    // lines of name (a small screen): then a pad with a drum shows only its name.
+    if (!has || numbers) {
+      const float after = c.text(fb, cx + app_.u(5), cy + int(app_.u(big ? 19 : 16)), std::to_string(i + 1).c_str(),
+                                 has || sounding ? text_ink : th.text_secondary);
+      if (big)
+        c.text(fn, after + app_.u(6), cy + int(app_.u(19)), note_name(kKitFirstNote + i).c_str(),
+               has || sounding ? text_ink : th.text_secondary);
+    }
     if (has) {
       std::string name = file_name(t.sampler.kit[i].sample);
       name = caps(name.substr(0, name.find_last_of('.')));
@@ -1578,7 +1513,7 @@ void InstrumentView::draw_kit(Canvas& c, const Rect& r, const Track& t) {
       // shortened if a word is still too long.
       const float room = cw - app_.u(8);
       std::vector<std::string> lines{name};
-      if (f.measure(name.c_str(), sp) > room) {
+      if (f.measure(name.c_str(), sp) > room && (roomy || !numbers)) {
         size_t cut = name.rfind(' ');
         while (cut != std::string::npos && cut > 0 && f.measure(name.substr(0, cut).c_str(), sp) > room)
           cut = name.rfind(' ', cut - 1);
@@ -1588,16 +1523,13 @@ void InstrumentView::draw_kit(Canvas& c, const Rect& r, const Track& t) {
         while (ln.size() > 1 && f.measure(ln.c_str(), sp) > room) ln.pop_back();
       int by = cy + ch - int(app_.u(6)) - int(lines.size() - 1) * line_h;
       for (const std::string& ln : lines) {
-        c.text(f, cx + app_.u(5), by, ln.c_str(), ink, sp);
+        c.text(f, cx + app_.u(5), by, ln.c_str(), text_ink, sp);
         by += line_h;
       }
     }
   }
-  // The selected slot: viewfinder corners.
-  const int i = kit_slot_;
-  if (i >= 0 && i < kKitSlots)
-    draw_brackets(c, Rect{r.x + pad + (i % cols) * (cw + gap), r.y + pad + (i / cols) * (ch + gap), cw, ch}, th.text,
-                  app_.u(1));
+  // The chosen pad: viewfinder corners.
+  if (chosen >= 0 && chosen < kKitSlots) draw_brackets(c, pad_cell(r, chosen), th.text, app_.u(1));
 }
 
 void InstrumentView::draw_browser(Canvas& c, const Rect& r) {
@@ -1616,7 +1548,8 @@ void InstrumentView::draw_browser(Canvas& c, const Rect& r) {
   const int visible = std::max(1, (r.bottom() - top_y) / row_h);
   if (bsel_ < btop_) btop_ = bsel_;
   if (bsel_ >= btop_ + visible) btop_ = bsel_ - visible + 1;
-  const bool empty = entries_.empty() || (entries_.size() == 1 && entries_[0].name == "..");
+  bool empty = true;
+  for (const auto& e : entries_) empty &= e.name == ".." || e.name == kLastFolderEntry;
   if (empty) c.text(f, r.x + app_.u(16), top_y + int(entries_.size() + 1) * row_h, 
                          browse_ == Browse::Presets ? "No folders or presets here" : "No folders or audio files here",
                          th.text_secondary);
@@ -1629,7 +1562,12 @@ void InstrumentView::draw_browser(Canvas& c, const Rect& r) {
     const int base = f.baseline_in(y, row_h);
     // A library bundle by its name ("Basic Piano"), a folder of presets or the one it holds.
     std::string label = e.name == ".." ? std::string("Up a folder") : e.is_dir ? e.name + "/" : e.name;
-    if (e.name != ".." && is_bundle(e.is_dir ? e.name : e.name.substr(0, e.name.find('/')))) {
+    if (e.name == kLastFolderEntry) {
+      // "Last folder: Drums" (the folder's own name; the whole path if it's the root).
+      const std::string last = last_browse_dir();
+      const std::string trimmed = last.size() > 1 ? last.substr(0, last.size() - 1) : last;
+      label = "Last folder: " + (trimmed.size() > 1 ? trimmed.substr(trimmed.find_last_of('/') + 1) : trimmed);
+    } else if (e.name != ".." && is_bundle(e.is_dir ? e.name : e.name.substr(0, e.name.find('/')))) {
       const std::string b = e.is_dir ? e.name : e.name.substr(0, e.name.find('/'));
       label = b.substr(0, b.size() - 9) + (e.is_dir ? "/" : "");
     }
@@ -1795,11 +1733,8 @@ int InstrumentView::entry_at(int x, int y) const {
 }
 
 Rect InstrumentView::kit_pad_rect(int i) const {
-  const Rect r = picture_rect();
-  const int pad = int(app_.u(10)), gap = int(app_.u(6));
-  const int cols = 4, rows = 4;
-  const int cw = (r.w - 2 * pad - (cols - 1) * gap) / cols, ch = (r.h - 2 * pad - (rows - 1) * gap) / rows;
-  return Rect{r.x + pad + (i % cols) * (cw + gap), r.y + pad + (i / cols) * (ch + gap), cw, ch};
+  // Where the Sound page last drew its pads (below the heading, above the help).
+  return pad_cell(kit_grid_, i);
 }
 
 void InstrumentView::step_selection(int dir) {
@@ -1824,6 +1759,7 @@ void InstrumentView::set_from_bar(const Row& row, const Rect& bar, int x) {
 void InstrumentView::pointer(const Gesture& g) {
   if (browser_open_) return pointer_browser(g);
   if (slices_open_) return pointer_slices(g);
+  if (kit_open_ && !browser_open_ && !recorder_open_) return pointer_kit(g);
   if (sample_open_) return pointer_sample(g);
 #if TWILL_PLUGINS
   if (plugins_open_) return pointer_browser(g);
@@ -1885,7 +1821,9 @@ void InstrumentView::pointer_list(const Gesture& g) {
             if (kit_pad_rect(i).contains(g.x, g.y)) pad = i;
           if (pad < 0) return;
           kit_slot_ = pad;
-          app_.invalidate(content);
+          app_.audition(app_.track(), audition_note());
+          open_kit_editor(pad);
+          return;
         }
         app_.audition(app_.track(), audition_note());
         return;
@@ -2286,6 +2224,7 @@ void InstrumentView::leave() {
   close_recorder();
   close_slices();
   close_sample_editor();
+  close_kit_editor();
 }
 
 std::vector<InstrumentView::Row> InstrumentView::recorder_rows() {
@@ -2577,7 +2516,7 @@ void InstrumentView::draw_recorder(Canvas& c, const Rect& pic) {
     default:
       heading = "READY";
       sub = rec_slot_ < 0 ? "Into " + t.name + ", saved in samples/Recorded"
-                          : "Into " + t.name + ", slot " + std::to_string(rec_slot_ + 1) + ", saved in samples/Recorded";
+                          : "Into " + t.name + ", pad " + std::to_string(rec_slot_ + 1) + ", saved in samples/Recorded";
       break;
   }
   float x = pic.x + app_.u(16);
@@ -2669,19 +2608,29 @@ void InstrumentView::draw_recorder(Canvas& c, const Rect& pic) {
   }
 }
 
-// The chosen row's explanation (sound_help), wrapped along the bottom of `r` under a rule: returns
-// the height it takes (0 for no text).
-int InstrumentView::draw_help(Canvas& c, const Rect& r, const std::string& text) {
-  if (text.empty()) return 0;
+// The chosen row's explanation (sound_help), wrapped along the bottom of `r` under a rule, in a
+// band as tall as the longest of `all` needs (the page's rows), at most kHelpLines lines: returns
+// its height (0 if none of them has any text). help_overflow() names one that needed more.
+int InstrumentView::draw_help(Canvas& c, const Rect& r, const std::string& text, const std::vector<std::string>& all) {
   const Theme& th = app_.theme();
   const Font& f = Font::get(FontFace::Regular, app_.u(kSmall + 1));
   const int pad = int(app_.u(10)), line_h = int(app_.u(kSmall + 5));
-  std::vector<std::string> lines = wrap(f, text, float(r.w - 2 * pad));
-  if (lines.size() > 4) lines.resize(4);
-  const int h = int(lines.size()) * line_h + 2 * pad;
+  const float w = float(r.w - 2 * pad);
+  int most = 0;
+  help_overflow_.clear();
+  for (const std::string& s : all) {
+    if (s.empty()) continue;
+    const int n = int(wrap(f, s, w).size());
+    if (n > kHelpLines && help_overflow_.empty()) help_overflow_ = s;
+    most = std::max(most, std::min(n, kHelpLines));
+  }
+  if (!most) return 0;
+  const int h = most * line_h + 2 * pad;
   const int top = r.bottom() - h;
   c.fill(Rect{r.x, top, r.w, h}, th.background);
   c.fill(Rect{r.x + pad, top, r.w - 2 * pad, std::max(1, int(app_.u(1)))}, th.divider);
+  std::vector<std::string> lines = wrap(f, text, w);
+  if (int(lines.size()) > kHelpLines) lines.resize(size_t(kHelpLines));
   int y = top + pad + int(app_.u(kSmall));
   for (const std::string& line : lines) {
     c.text(f, r.x + pad, y, line.c_str(), th.text_secondary);

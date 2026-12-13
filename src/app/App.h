@@ -44,6 +44,7 @@ struct InspectorField {
   bool heading = false;  // a section title: drawn as one, and the selection passes over it
   bool buttons = false;  // the label is a button combination ("Sel + X"), drawn as keycaps
   bool opens = false;    // A opens another screen or panel: "..." after the label
+  std::string help = "";  // what it does, a sentence: shown along the panel's bottom while it's chosen
 };
 
 struct Hint {
@@ -186,6 +187,8 @@ class App {
   Rect content_rect() const { return content_; }
   // `note`: a few quiet words beside the title (the main menu's build).
   void open_inspector(std::string title, std::vector<InspectorField> fields, std::string note = "");
+  // Y while the panel just opened is up (the kit editor's: the pad plays). Cleared by open_inspector.
+  void set_inspector_y(std::function<void()> f) { inspector_y_ = std::move(f); }
   bool inspector_open() const { return !inspector_fields_.empty(); }
   // The audio load as the About panel shows it: "45%, peaks 71%" (peaks over the last 3 s).
   std::string load_text();
@@ -481,7 +484,7 @@ class App {
   bool name_edit_ = false;
   int name_track_ = -1;  // the track being named; -1: the song
   bool name_sound_ = false;  // naming a sound preset (or kit) of name_track_'s, to save it
-  void load_sound_preset(int track, const Track& sound, const std::string& name);
+  void load_sound_preset(int track, const Track& sound, const std::string& name, bool remember = true);
   bool write_sound_preset(int track, const std::string& name);  // false: not saved (asked first)
   std::string name_draft_;
   int name_cursor_ = 0;
@@ -505,6 +508,7 @@ class App {
   // Inspector.
   std::string inspector_title_, inspector_note_;
   std::vector<InspectorField> inspector_fields_;
+  std::function<void()> inspector_y_;
   // Notes from a MIDI keyboard passed on to a MIDI Out track: where each one went, for its note off.
   struct LiveOut {
     int8_t channel = -1;

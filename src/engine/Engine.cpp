@@ -1525,9 +1525,13 @@ void Engine::render_block(float* out, int frames) {
   for (size_t i = 0; i < voices_.size(); ++i) {
     const Voice& v = *voices_[i];
     int32_t z = -1;
-    if (v.track >= 0 && v.track < int(snap_->tracks.size()) && v.zone >= 0 && v.instrument == InstrumentType::Sampler) {
+    if (v.track >= 0 && v.track < int(snap_->tracks.size()) && v.instrument == InstrumentType::Sampler) {
       const SnapTrack& t = snap_->tracks[size_t(v.track)];
-      if (t.sampler.mode == SamplerMode::Multi && v.zone < int(t.zones.size())) z = (v.track << 20) | t.zones[size_t(v.zone)].index;
+      const int pad = int(v.note.pitch) - kKitFirstNote;
+      if (t.sampler.mode == SamplerMode::Multi && v.zone >= 0 && v.zone < int(t.zones.size()))
+        z = (v.track << 20) | t.zones[size_t(v.zone)].index;
+      else if (t.sampler.mode == SamplerMode::Kit && pad >= 0 && pad < kKitSlots)
+        z = (v.track << 20) | pad;
     }
     voice_zones_[i].store(z, std::memory_order_relaxed);
   }

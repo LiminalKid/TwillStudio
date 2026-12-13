@@ -235,17 +235,8 @@ std::string sound_help(const Track& t, const std::string& label_in, ParamId para
   if (label == "Edit slices") return "A full-screen editor: see, move, add and remove the slices' cuts.";
   if (label == "Library preset") return "The sample library preset this track plays.";
   if (label == "Zones") return "How many samples the preset has, and which notes they cover.";
-  if (label == "Slot") return "Which drum the Slot settings below change. Each slot plays on its own note.";
-  if (label == "Slot sample") return "The sample this drum plays.";
-  if (label == "Record into slot") return "Records a new sample for this drum.";
-  if (label == "Slot tune") return "Repitches this drum by semitones.";
-  if (label == "Slot level") return "This drum's volume.";
-  if (label == "Slot pan") return "Where this drum sits, left to right.";
-  if (label == "Choke group") return "Drums in the same group cut each other off, like an open and closed hi-hat.";
-  if (label == "Slot attack") return "Fades this drum in, softening its hit.";
-  if (label == "Slot decay") return "Cuts this drum short. Full lets the whole sample play.";
-  if (label == "Slot reverb" || label == "Slot delay" || label == "Slot chorus")
-    return "Sends this drum to the effect, on top of the track's own send.";
+  if (label == "Edit kit")
+    return "A full-screen editor for the pads: each one's sample, tune, level, decay and more, and filling pads from a folder.";
   if (label == "Timing") return "Plays this track's notes early or late. Early helps a sound that's slow to start.";
   if (label == "Swing") return "Delays every other step for a shuffle. Song's follows the song's swing.";
   if (label == "MIDI channel") return "The channel this track's notes are sent on.";

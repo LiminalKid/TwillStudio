@@ -652,6 +652,7 @@ void copy_sound(const Track& from, Track& to) {
   to.sampler = from.sampler;
   to.tone = from.tone;
   to.timing_ms = from.timing_ms;
+  to.sound_preset = from.sound_preset;
   std::copy(std::begin(from.mods), std::end(from.mods), std::begin(to.mods));
 }
 
@@ -715,7 +716,7 @@ bool has_sound_preset(const Track& t) {
 bool is_kit(const Track& t) { return t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit; }
 
 bool Track::operator==(const Track& o) const {
-  return name == o.name && colour == o.colour && instrument == o.instrument && voices == o.voices &&
+  return name == o.name && sound_preset == o.sound_preset && colour == o.colour && instrument == o.instrument && voices == o.voices &&
          macro == o.macro && sampler == o.sampler && tone == o.tone && level == o.level && pan == o.pan &&
          send_chorus == o.send_chorus && send_delay == o.send_delay && send_reverb == o.send_reverb &&
          timing_ms == o.timing_ms && swing == o.swing &&

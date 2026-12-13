@@ -9,7 +9,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 10, kTrakVersion = 19, kClipVersion = 2;
+constexpr uint16_t kProjVersion = 10, kTrakVersion = 20, kClipVersion = 2;
 
 class Writer {
  public:
@@ -201,6 +201,7 @@ std::vector<uint8_t> save_project(const Project& p) {
     w.u8(uint8_t(int8_t(t.sampler.transpose)));               // version 17
     w.f32(t.sampler.loop_xfade);                              // version 18
     w.f32(t.macro.glide);                                     // version 19
+    w.str(t.sound_preset);                                    // version 20
     w.end_chunk(c);
   }
 #if TWILL_PLUGINS
@@ -266,6 +267,7 @@ std::vector<uint8_t> save_sound(const Track& t, const std::string& name) {
   Track s;
   copy_sound(t, s);
   s.name = name;
+  s.sound_preset = name;
   p.tracks.push_back(s);
   return save_project(p);
 }
@@ -477,6 +479,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (version >= 17) t.sampler.transpose = std::max(-24, std::min(24, int(int8_t(r.u8()))));
       if (version >= 18) t.sampler.loop_xfade = std::max(0.0f, std::min(500.0f, r.f32()));
       if (version >= 19) t.macro.glide = std::max(0.0f, std::min(1.0f, r.f32()));
+      if (version >= 20) t.sound_preset = r.str();
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
     } else if (std::memcmp(tag, "CLIP", 4) == 0) {
       Clip cl;

@@ -167,7 +167,7 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
       <dl class="keys">
         <dt><span class="k">▲ ▼</span></dt><dd>choose a setting</dd>
         <dt><span class="k">◀ ▶</span></dt><dd>change it (<span class="k">R1</span> held: bigger steps)</dd>
-        <dt><span class="k">A</span></dt><dd>browse samples, presets, kits; edit a sample or its slices</dd>
+        <dt><span class="k">A</span></dt><dd>browse samples, presets, kits; edit a sample, its slices, or a kit's pads</dd>
         <dt><span class="k">B</span></dt><dd>reset the setting</dd>
         <dt><span class="k">Y</span></dt><dd>listen</dd>
         <dt><span class="k">X</span></dt><dd>track settings: name, level, pan, mute, solo</dd>
@@ -247,12 +247,12 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
 
     <article class="card">
       <h2><span class="swatch" style="background:var(--blue)"></span>Drum kit <small>Sixteen pads</small></h2>
-      <img class="shot" src="screens/kit.png" alt="The Drum kit engine: sixteen pads in a four by four grid, the selected pad's settings on the left">
+      <img class="shot" src="screens/kit.png" alt="The kit editor: sixteen pads in a four by four grid, pad 1 at the bottom left, the chosen pad's sample and settings on the right">
       <ul class="what" style="padding-left:14px;margin:0;display:grid;gap:2px">
         <li>A new Drum kit starts as the factory kit. Pads play C2 upward, kick on C2.</li>
-        <li><b>Slot</b> picks a pad. Each pad has its own sample, tune, level, pan, choke group and decay.</li>
-        <li><b>Slot reverb / delay / chorus</b> send just that drum to an effect, on top of the track's sends.</li>
-        <li><b>Load a kit</b> / <b>Save the kit</b> keep all sixteen pads. <b>Record into slot</b> samples a USB input.</li>
+        <li><b>Edit kit</b> on the Sound page opens the pads: <span class="k">D-pad</span> picks one, <span class="k">Y</span> plays it, <span class="k">A</span> chooses its sample, <span class="k">X</span> its settings (tune, level, pan, choke, attack, decay, sends).</li>
+        <li><span class="k">Sel</span>+<span class="k">Y</span> / <span class="k">Sel</span>+<span class="k">R</span> copy and paste a pad. <b>Fill from a folder</b> (in <span class="k">X</span>) loads a folder's samples into the pads.</li>
+        <li><b>Load a kit</b> / <b>Save the kit</b> keep all sixteen pads.</li>
       </ul>
     </article>
 

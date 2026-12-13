@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "app/App.h"
+#include "app/InstrumentView.h"
 #include "gfx/Canvas.h"
 #include "platform/null/NullPlatform.h"
 
@@ -118,7 +119,18 @@ int main(int argc, char** argv) {
   d.tap(kRight, kSelect);
   ok = d.shot(out + "/roll.png") && ok;
   d.tap(kRight, kSelect);
+  {
+    // The kit editor, on the snare.
+    InstrumentView& iv = d.app.instrument();
+    const int r = iv.find_row("Edit kit");
+    for (int k = 0; k < 40 && r >= 0 && iv.selection() != r; ++k) d.tap(iv.selection() < r ? kDown : kUp);
+    d.tap(kA);
+    d.tap(kRight);
+    d.tap(kRight);
+  }
   ok = d.shot(out + "/kit.png") && ok;
+  d.tap(kB);
+  while (d.app.instrument().selection() > 0) d.tap(kUp);  // the next track's page from its top
   d.tap(kDown, kSelect);
   ok = d.shot(out + "/synth.png") && ok;
   d.tap(kRight, kSelect);

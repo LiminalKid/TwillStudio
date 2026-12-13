@@ -25,7 +25,7 @@ namespace twill {
 namespace {
 // Sizes, in layout units (x2 on the Brick Pro); see the arrangement's for the reasoning.
 constexpr float kTopBarH = 32, kHintBarH = 28, kTopText = 16, kHintText = 13;
-constexpr float kPanelW = 250, kPanelTitle = 18, kPanelText = 13, kPanelRowH = 24;
+constexpr float kPanelW = 250, kPanelTitle = 18, kPanelText = 13, kPanelRowH = 24, kPanelHelp = 11;
 constexpr uint64_t kAutosaveDelayUs = 3000000;  // save 3 s after the last edit
 constexpr uint64_t kRenderSliceUs = 25000;       // a render works this long a frame, so that the bar moves
 constexpr int kStrip = 32;                      // see App::draw
@@ -552,7 +552,7 @@ void App::open_sound_presets(int track) {
   if (kit) {
     list.push_back({"Factory kit", none, nullptr, [this, track] {
                       Track t = factory_kit_track();
-                      load_sound_preset(track, t, "Factory kit");
+                      load_sound_preset(track, t, "Factory kit", false);
                     }});
   }
   std::vector<Platform::DirEntry> entries;
@@ -577,10 +577,11 @@ void App::open_sound_presets(int track) {
   open_inspector(kit ? "Load a kit" : "Load a sound preset", std::move(list));
 }
 
-void App::load_sound_preset(int track, const Track& sound, const std::string& name) {
+void App::load_sound_preset(int track, const Track& sound, const std::string& name, bool remember) {
   if (track < 0 || track >= int(project_.tracks.size())) return;
   Track t = project_.tracks[size_t(track)];
   copy_sound(sound, t);
+  t.sound_preset = remember ? name : std::string();  // what saving again offers
   if (default_track_name(t.name)) t.name = name;  // a name chosen for the track stays
   if (!(t == project_.tracks[size_t(track)])) history_.change_track(track, t);
   message("Loaded \"" + name + "\"");
@@ -593,7 +594,9 @@ void App::save_sound_preset(int track) {
   name_edit_ = true;
   name_sound_ = true;
   name_track_ = track;
-  name_draft_ = project_.tracks[size_t(track)].name;
+  // The name it was last saved or loaded under, so saving again is A, A; else the track's.
+  const Track& t = project_.tracks[size_t(track)];
+  name_draft_ = t.sound_preset.empty() ? t.name : t.sound_preset;
   name_cursor_ = int(name_draft_.size());
   invalidate_all();
 }
@@ -615,6 +618,12 @@ bool App::write_sound_preset(int track, const std::string& name) {
     return false;
   }
   message(std::string("Saved the ") + (kit ? "kit" : "sound preset") + " \"" + name + "\"");
+  // Remembered for the next save, as a song's name is: not an undoable edit, but autosaved.
+  if (project_.tracks[size_t(track)].sound_preset != name) {
+    project_.tracks[size_t(track)].sound_preset = name;
+    last_edit_us_ = p_.micros();
+    saved_revision_ = ~0ull;
+  }
   return true;
 }
 
@@ -1449,7 +1458,7 @@ void App::load_settings() {
     if (line == "audio=low") audio_pref_ = 0;
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
     const size_t eq = line.find('=');
-    if (line.rfind("rec.", 0) == 0 && eq != std::string::npos) settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
+    if ((line.rfind("rec.", 0) == 0 || line.rfind("browse.", 0) == 0) && eq != std::string::npos) settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
   }
 }
@@ -1623,6 +1632,7 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   inspector_title_ = std::move(title);
   inspector_note_ = std::move(note);
   inspector_fields_ = std::move(fields);
+  inspector_y_ = nullptr;
   inspector_live_ = false;
   inspector_sel_ = 0;
   inspector_scroll_ = 0;
@@ -1650,6 +1660,10 @@ void App::handle_inspector() {
   if (in.pressed(kX) || in.pressed(kB)) {
     close_inspector();
     return;
+  }
+  if (in.pressed(kY) && inspector_y_) {
+    auto y = inspector_y_;
+    y();
   }
   const int dir = in.pressed_or_repeat(kUp) ? -1 : in.pressed_or_repeat(kDown) ? 1 : 0;
   if (dir) step_inspector(dir);
@@ -1725,6 +1739,7 @@ void App::handle_global() {
     if (in.pressed(kY) || in.pressed(kR)) {
       if (view_ == View::PianoRoll) in.pressed(kY) ? roll_->copy() : roll_->paste();
       else if (view_ == View::Arrangement) in.pressed(kY) ? arrangement_->copy() : arrangement_->paste();
+      else if (view_ == View::Instrument) instrument_->kit_copy_paste(in.pressed(kY));  // a pad, in the kit editor
     }
     return;
   }
@@ -2438,10 +2453,35 @@ void App::draw_inspector(Canvas& c) {
   const float sp = u(kCapsSpacing);
   const int row_h = int(u(kPanelRowH));
 
+  // The chosen row's explanation along the bottom, in a band as tall as the longest of the panel's
+  // (so it keeps still), as on the Sound page.
+  int help_h = 0;
+  {
+    const Font& hf = Font::get(FontFace::Regular, u(kPanelHelp + 1));
+    const int pad = int(u(12)), line_h = int(u(kPanelHelp + 5));
+    const float w = float(r.w - 2 * pad);
+    int most = 0;
+    for (const InspectorField& fl : inspector_fields_)
+      if (!fl.help.empty()) most = std::max(most, std::min(4, int(wrap(hf, fl.help, w).size())));
+    if (most) {
+      help_h = most * line_h + 2 * int(u(8));
+      const int top = r.bottom() - help_h;
+      c.fill(Rect{r.x + pad, top, r.w - 2 * pad, std::max(1, int(u(1)))}, theme_.divider);
+      const InspectorField& chosen = inspector_fields_[size_t(std::max(0, std::min(inspector_sel_, int(inspector_fields_.size()) - 1)))];
+      std::vector<std::string> lines = wrap(hf, chosen.help, w);
+      if (lines.size() > 4) lines.resize(4);
+      int ly = top + int(u(8)) + int(u(kPanelHelp));
+      for (const std::string& ln : lines) {
+        c.text(hf, r.x + pad, ly, ln.c_str(), theme_.text_secondary);
+        ly += line_h;
+      }
+    }
+  }
+
   // Rows that don't fit scroll, keeping the selection in view. The last row shown may be cut off
   // at the bottom, which hints at more; arrows beside the title say which way there's more.
   const int n = int(inspector_fields_.size());
-  const Rect list{r.x, y, r.w, r.bottom() - int(u(4)) - y};
+  const Rect list{r.x, y, r.w, r.bottom() - int(u(4)) - help_h - y};
   inspector_list_ = list;
   inspector_row_h_ = std::max(1, row_h);
   const int visible = std::max(1, list.h / row_h);
