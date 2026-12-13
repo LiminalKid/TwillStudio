@@ -409,7 +409,7 @@ void PianoRollView::open_settings() {
                       }});
     // Parameter locks: this note's own value for a setting ("-" when it follows the track).
     const int track = app.track();
-    for (ParamId pid : automatable_params(app.project().tracks[size_t(track)].instrument)) {
+    for (ParamId pid : automatable_params(app.project().tracks[size_t(track)])) {
       if (pid >= 100) continue;  // mixer and effect settings aren't per note
       fields.push_back({"Lock: " + param_name(app.project().tracks[size_t(track)], pid),
                         [first, pid, &app, track] {
@@ -456,7 +456,16 @@ void PianoRollView::open_clip_settings() {
   if (!clip) return;
   const uint32_t cid = clip->id;
   std::vector<InspectorField> fields;
-  // The clip's loop first (what a placement in the arrangement repeats), then the grid and the rest.
+  // Placed more than once (linked: editing it changes them all), said first, as it's easily
+  // forgotten by now; A gives this one a clip of its own (App::unlink_clip).
+  if (const Placement* pl = app.open_placement(); pl && app.project().placements_of(pl->clip_id) > 1)
+    fields.push_back({App::linked_label(app.project().placements_of(pl->clip_id)),
+                      [] { return std::string("A: unlink this one"); }, nullptr, [&app] {
+                        const Placement* p = app.open_placement();
+                        app.close_inspector();
+                        if (p) app.unlink_clip(app.track(), p->start);
+                      }});
+  // The clip's loop (what a placement in the arrangement repeats), then the grid and the rest.
   fields.push_back({"Loop length", [&app, cid] {
                       const Clip* c = app.project().find_clip(cid);
                       char b[24];
@@ -518,7 +527,7 @@ void PianoRollView::open_clip_settings() {
                     [this, &app](int step, bool) {
                       // Off, Velocity, then each automatable setting.
                       std::vector<int> options = {-1, 0};
-                      for (ParamId pid : automatable_params(app.project().tracks[size_t(app.track())].instrument))
+                      for (ParamId pid : automatable_params(app.project().tracks[size_t(app.track())]))
                         options.push_back(int(pid));
                       auto it = std::find(options.begin(), options.end(), lane_);
                       int idx = it == options.end() ? 1 : int(it - options.begin());
@@ -550,6 +559,7 @@ void PianoRollView::open_clip_settings() {
                     }});
   // The way up to the main menu (Menu and Select + X here open this panel).
   fields.push_back({"Main menu", [] { return std::string("press A"); }, nullptr, [&app] { app.open_main_menu(); }});
+  fields.back().opens = true;
   app.open_inspector("Clip", std::move(fields));
 }
 
@@ -841,6 +851,19 @@ void PianoRollView::draw(Canvas& c) {
       c.text(small, x + app_.u(4), rbase, std::to_string(t / bar + 1).c_str(), th.text);
     } else if (int64_t(beat) * l.cell_w / s >= int(app_.u(10))) {
       c.vline(x, l.ruler.bottom() - int(app_.u(4)), l.ruler.bottom(), th.grid_beat);
+    }
+  }
+  // Linked (placed more than once): said at the ruler's right end, as editing changes them all.
+  if (const Placement* opl = app_.open_placement()) {
+    if (const int uses = p.placements_of(opl->clip_id); uses > 1) {
+      char b[24];
+      std::snprintf(b, sizeof b, "LINKED x%d", uses);
+      const int pad = int(app_.u(8));
+      const int w = int(small.measure(b)) + 2 * pad;
+      const Rect tag{l.ruler.right() - w, l.ruler.y, w, l.ruler.h - line};
+      c.fill(tag, th.header);
+      c.vline(tag.x, l.ruler.y, l.ruler.bottom(), th.grid_bar);
+      c.text(small, tag.x + pad, rbase, b, app_.track_colour(app_.track()));
     }
   }
   c.fill(Rect{content.x, l.ruler.bottom() - line, content.w, line}, th.text);

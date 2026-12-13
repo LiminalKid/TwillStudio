@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TwillStudio VERSION 0.9.7 LANGUAGES CXX)
+project(TwillStudio VERSION 0.9.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +64,7 @@ add_library(twill_core STATIC
   src/engine/Effects.cpp
   src/engine/Engine.cpp
   src/engine/Sample.cpp
+  src/engine/LoopFinder.cpp
   src/engine/PlaitsVoice.cpp
   src/engine/Resampler.cpp
   src/engine/Snapshot.cpp
@@ -84,6 +85,10 @@ add_library(twill_core STATIC
   src/app/DemoSong.cpp
   src/app/FactorySounds.cpp
   src/app/InstrumentView.cpp
+  src/app/SliceEditor.cpp
+  src/app/SampleEditor.cpp
+  src/app/SoundHelp.cpp
+  src/app/WaveEditor.cpp
   src/app/MixerView.cpp
   src/app/PianoRollView.cpp
   src/app/InputTracker.cpp

@@ -43,6 +43,7 @@ struct InspectorField {
   std::function<void()> press = nullptr;               // A; null if A does nothing
   bool heading = false;  // a section title: drawn as one, and the selection passes over it
   bool buttons = false;  // the label is a button combination ("Sel + X"), drawn as keycaps
+  bool opens = false;    // A opens another screen or panel: "..." after the label
 };
 
 struct Hint {
@@ -123,6 +124,12 @@ class App {
   Clip* open_clip();
   const Clip* open_clip() const { return const_cast<App*>(this)->open_clip(); }
   void open(int track, const Placement& pl);  // makes `pl` the track's open clip
+  // Unlinks the placement starting at `start` on the track: it plays a clip of its own, a copy of
+  // the clip it shared with other placements (one undo step). The roll, if it has it open, follows.
+  // `quiet`: no message (the caller sums up several).
+  bool unlink_clip(int track, Tick start, bool quiet = false);
+  // "Linked to 1 other" / "Linked to 2 others" for a clip placed n times (n > 1).
+  static std::string linked_label(int placements);
   void show(View v);
   // Moves through the views in order (arrangement, roll, sound, mixer), wrapping round.
   void step_view(int by);

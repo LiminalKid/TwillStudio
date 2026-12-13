@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "app/App.h"
+#include "app/SoundHelp.h"
 #include "app/Paper.h"
 #include "app/ArrangementView.h"
 #include "app/InstrumentView.h"
@@ -28,6 +29,8 @@
 #include "platform/sdl2/AlsaCapture.h"
 #include "platform/sdl2/PowerSupply.h"
 #include "engine/Resampler.h"
+#include "engine/LoopFinder.h"
+#include "stmlib/dsp/hysteresis_quantizer.h"
 #include "engine/Sample.h"
 #include "app/MixerView.h"
 #include "app/PianoRollView.h"
@@ -1399,6 +1402,81 @@ void test_sampler_slices_and_kit() {
   CHECK(*std::max_element(out.begin(), out.end()) == 0);
 }
 
+// Slices placed by hand: notes play from each cut to the next, the cuts are saved, a Start or End
+// moved past a cut drops it, and Equal or At transients clears them.
+void test_sampler_slices_by_hand() {
+  auto s = std::make_shared<twill::SampleData>();
+  std::vector<float> d(16000);  // 8000 frames, a level step every 1000: 1/8, 2/8, ...
+  for (int i = 0; i < 8000; ++i) d[size_t(2 * i)] = d[size_t(2 * i + 1)] = (i / 1000 + 1) / 8.0f;
+  s->set_from_float(d, 2);
+  SamplerFixture f(s);
+  twill::SamplerSettings& sm = f.p.tracks[0].sampler;
+  sm.mode = twill::SamplerMode::Slice;
+  sm.root = 60;
+  sm.slice_cuts = {3000 / 8000.0f, 5000 / 8000.0f};  // three slices: 0-3000, 3000-5000, 5000-8000
+  f.p.tracks[0].level = 1;
+  f.p.tracks[0].tone.attack = 0;
+  CHECK(sm.get(twill::kParamSliceMode) == 2);
+  auto level_of = [](float step) { return step / 8 * 100 / 127.0f; };  // the level at velocity 100
+  f.p.clips[0].notes = {note_at(0, 61, Q / 4)};  // slice 2 starts at 3000: level 4/8
+  std::vector<float> out = f.render(0.1f);
+  CHECK_MSG(std::fabs(out[2 * 600] - level_of(4)) < 0.05f, "slice 2 at its start %.3f", out[2 * 600]);
+  f.p.clips[0].notes = {note_at(0, 62, Q / 4)};  // slice 3 starts at 5000: level 6/8
+  out = f.render(0.1f);
+  CHECK_MSG(std::fabs(out[2 * 600] - level_of(6)) < 0.05f, "slice 3 at its start %.3f", out[2 * 600]);
+  f.p.clips[0].notes = {note_at(0, 63, Q / 4)};  // no fourth slice
+  out = f.render(0.1f);
+  CHECK(*std::max_element(out.begin(), out.end()) == 0);
+  // Transpose: up an octave, slice 2 (3000 to 5000) plays twice as fast, so it's over by 1400.
+  f.p.clips[0].notes = {note_at(0, 61, Q / 4)};
+  out = f.render(0.1f);
+  CHECK_MSG(out[2 * 1400] > 0.1f, "untransposed %.3f", out[2 * 1400]);
+  sm.set(twill::kParamTranspose, 12);
+  CHECK(sm.transpose == 12 && twill::format_param(twill::kParamTranspose, 12) == "+12 st");
+  out = f.render(0.1f);
+  CHECK_MSG(std::fabs(out[2 * 1400]) < 0.01f && out[2 * 600] > 0.1f, "an octave up %.3f", out[2 * 1400]);
+  // The same as a note's lock, which a Slicer's note panel offers in place of Fine tune.
+  sm.set(twill::kParamTranspose, 0);
+  {
+    twill::Note n = note_at(0, 61, Q / 4);
+    n.set_lock(twill::kParamTranspose, 12);
+    f.p.clips[0].notes = {n};
+  }
+  out = f.render(0.1f);
+  CHECK_MSG(std::fabs(out[2 * 1400]) < 0.01f && out[2 * 600] > 0.1f, "locked an octave up %.3f", out[2 * 1400]);
+  {
+    const std::vector<twill::ParamId> ids = twill::automatable_params(f.p.tracks[0]);
+    CHECK(std::count(ids.begin(), ids.end(), twill::kParamTranspose) == 1 &&
+          std::count(ids.begin(), ids.end(), twill::kParamFineTune) == 0);
+    twill::Track single = f.p.tracks[0];
+    single.sampler.mode = twill::SamplerMode::Single;
+    const std::vector<twill::ParamId> s1 = twill::automatable_params(single);
+    CHECK(std::count(s1.begin(), s1.end(), twill::kParamTranspose) == 0 &&
+          std::count(s1.begin(), s1.end(), twill::kParamFineTune) == 1);
+  }
+  sm.set(twill::kParamTranspose, 12);
+
+  // Saved and loaded.
+  twill::Project song;
+  twill::Track t;
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler = sm;
+  song.tracks.push_back(t);
+  std::vector<uint8_t> bytes = twill::save_project(song);
+  twill::Project back;
+  std::string err;
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.tracks[0].sampler.slice_cuts == sm.slice_cuts &&
+        back.tracks[0].sampler.transpose == 12);
+  sm.set(twill::kParamTranspose, 0);
+
+  // Start moved past the first cut drops it; Equal clears the rest.
+  twill::SamplerSettings m = sm;
+  m.set(twill::kParamSampleStart, 0.5f);
+  CHECK(m.slice_cuts.size() == 1 && m.slice_cuts[0] == 5000 / 8000.0f);
+  m.set(twill::kParamSliceMode, 0);
+  CHECK(m.slice_cuts.empty() && !m.slice_transients && m.get(twill::kParamSliceMode) == 0);
+}
+
 // In a kit, Voices counts per drum: two drums at once both play even at one voice, while a drum
 // hit again still cuts off its own last hit.
 // Slicing at transients: a "drum loop" of four decaying noise hits at uneven places and levels.
@@ -1521,6 +1599,75 @@ void test_kit_one_shot() {
   f.p.clips[0].notes = {note_at(0, 60, Q / 16)};
   out = f.render(1.2f);
   CHECK_MSG(at(out, 0.8) < 0.01f * early, "single mode after the note %.3f", at(out, 0.8));
+}
+
+// A kit has no track envelope: each drum has its own attack, and a short track decay with no
+// sustain (which once cut every drum short) does nothing. The attack is saved with the song, and
+// an older kit's envelope moves onto its drums.
+void test_kit_slot_attack() {
+  auto s = std::make_shared<twill::SampleData>();
+  s->set_from_float(std::vector<float>(96000, 0.1f), 2);  // one second at a constant level
+  SamplerFixture f(s);
+  twill::Track& t = f.p.tracks[0];
+  t.sampler.mode = twill::SamplerMode::Kit;
+  t.sampler.kit[0].sample = "test.wav";
+  t.level = 1;
+  t.tone.attack = 0.6f;  // all ignored on a kit
+  t.tone.decay = 0.1f;
+  t.tone.sustain = 0;
+  auto at = [](const std::vector<float>& o, double seconds) { return std::fabs(o[2 * size_t(seconds * 48000)]); };
+  f.p.clips[0].notes = {note_at(0, twill::kKitFirstNote, Q / 16)};
+  std::vector<float> out = f.render(1.2f);
+  const float full = at(out, 0.3);
+  CHECK_MSG(full > 0.05f, "kit drum at 0.3 s %.4f", full);
+  CHECK_MSG(at(out, 0.01) > 0.9f * full, "no track attack: at 0.01 s %.4f of %.4f", at(out, 0.01), full);
+  CHECK_MSG(at(out, 0.8) > 0.9f * full, "no track decay: at 0.8 s %.4f of %.4f", at(out, 0.8), full);
+  // The drum's own attack: 0.5 is 0.1 s to full.
+  t.sampler.kit[0].attack = 0.5f;
+  out = f.render(1.2f);
+  CHECK_MSG(at(out, 0.01) < 0.3f * full, "slot attack at 0.01 s %.4f of %.4f", at(out, 0.01), full);
+  CHECK_MSG(at(out, 0.3) > 0.9f * full, "slot attack at 0.3 s %.4f of %.4f", at(out, 0.3), full);
+
+  // Saved and loaded.
+  twill::Project song;
+  twill::Track kit;
+  kit.instrument = twill::InstrumentType::Sampler;
+  kit.sampler.mode = twill::SamplerMode::Kit;
+  kit.sampler.kit[3].attack = 0.25f;
+  song.tracks.push_back(kit);
+  std::vector<uint8_t> bytes = twill::save_project(song);
+  twill::Project back;
+  std::string err;
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.tracks[0].sampler.kit[3].attack == 0.25f);
+  // No double fold: the loaded track's envelope wasn't touched for a current file.
+  CHECK(back.tracks[0].tone == kit.tone);
+
+  // An older kit: its attack goes onto every drum; a decay to silence shortens the drums' decays
+  // (to about 1.5x the envelope's time, as a slot's decay runs to -60 dB), but not one that was
+  // shorter already; and the track's envelope goes back to the default.
+  twill::Track old = kit;
+  old.tone.attack = 0.3f;
+  old.tone.decay = 0.4f;
+  old.tone.sustain = 0;
+  old.tone.release = 0.9f;
+  old.sampler.kit[1].decay = 0.05f;
+  twill::fold_kit_envelope(old);
+  CHECK(old.sampler.kit[0].attack == 0.3f && old.sampler.kit[7].attack == 0.3f);
+  const float secs = twill::kit_decay_seconds(old.sampler.kit[0].decay);
+  CHECK_MSG(std::fabs(secs - 1.5f * twill::env_seconds(0.4f)) < 0.01f, "folded decay %.3f s", secs);
+  CHECK(old.sampler.kit[1].decay == 0.05f);
+  CHECK(old.tone == twill::ToneSettings{});
+  // A sustain part way is dropped: the drums ring as they did with sustain up.
+  twill::Track held = kit;
+  held.tone.sustain = 0.6f;
+  held.tone.decay = 0.2f;
+  twill::fold_kit_envelope(held);
+  CHECK(held.sampler.kit[0].decay == 1 && held.tone == twill::ToneSettings{});
+  // Not a kit: left alone.
+  twill::Track synth;
+  synth.tone.sustain = 0;
+  twill::fold_kit_envelope(synth);
+  CHECK(synth.tone.sustain == 0);
 }
 
 void test_sampler_loop_sustains() {
@@ -3111,6 +3258,401 @@ void test_ui_track_settings_engine_to_sampler() {
   CHECK(ui.app.project().tracks[0].instrument == twill::InstrumentType::Macro);
 }
 
+// The Sound page on a kit: each drum's Slot attack beside its Slot decay, and no track envelope.
+void test_ui_kit_has_no_envelope() {
+  UiDriver ui;
+  ui.tap(twill::kLeft, twill::kSelect);
+  ui.tap(twill::kLeft, twill::kSelect);  // sound view, track 1
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Kit;
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  CHECK(ui.app.instrument().find_row("Slot attack") >= 0 && ui.app.instrument().find_row("Slot decay") >= 0);
+  for (const char* gone : {"Attack", "Decay", "Sustain", "Release"})
+    CHECK_MSG(ui.app.instrument().find_row(gone) < 0, "%s on a kit", gone);
+  t.sampler.mode = twill::SamplerMode::Single;
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  CHECK(ui.app.instrument().find_row("Attack") >= 0 && ui.app.instrument().find_row("Slot attack") < 0);
+}
+
+// The slice editor (Edit slices on a Slicer's Sound page): Left/Right choose a slice, A held +
+// Right moves its start (making the slicing By hand, from the slices as they were), A splits it,
+// X's panel joins it to the one before, B goes back. Equal drops the cuts again.
+void test_ui_slices_by_hand() {
+  UiDriver ui;
+  ui.app.show(twill::App::View::Instrument);
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Slice;
+  t.sampler.sample = "samples/Factory/49 Cymbal.wav";  // a factory sample, written at start
+  t.sampler.slices = 4;
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  twill::InstrumentView& iv = ui.app.instrument();
+  const twill::SamplerSettings& sm = ui.app.project().tracks[0].sampler;
+  CHECK(iv.find_row("Slices") >= 0 && iv.find_row("Edit slices") >= 0);
+  // The slicing straight after the sample; the root is the note that plays slice 1.
+  CHECK(iv.find_row("Sample") >= 0 && iv.find_row("Sample") < iv.find_row("Slicing mode") && iv.find_row("Slicing mode") < iv.find_row("Slices") &&
+        iv.find_row("Slices") < iv.find_row("Edit slices") && iv.find_row("Edit slices") < iv.find_row("First slice on") &&
+        iv.find_row("First slice on") < iv.find_row("Transpose") && iv.find_row("Root note") < 0 &&
+        iv.find_row("Fine tune") < 0);
+  const int r = iv.find_row("Edit slices");
+  for (int k = 0; k < 40 && iv.selection() != r; ++k) ui.tap(iv.selection() < r ? twill::kDown : twill::kUp);
+  ui.tap(twill::kA);
+  CHECK(iv.slices_open() && sm.slice_cuts.empty());
+  // Slice 2, its start a little later: by hand now, the other cuts where Equal had them.
+  ui.tap(twill::kRight);
+  CHECK(iv.slice_selection() == 1);
+  ui.tap(twill::kRight, twill::kA, 3);
+  ui.step(0);  // A up: the move's end, no split
+  CHECK_MSG(sm.slice_cuts.size() == 3, "%zu cuts", sm.slice_cuts.size());
+  if (sm.slice_cuts.size() == 3) {
+    CHECK(sm.slice_cuts[0] > 0.25f && sm.slice_cuts[0] < 0.27f);
+    CHECK(std::fabs(sm.slice_cuts[1] - 0.5f) < 0.001f && std::fabs(sm.slice_cuts[2] - 0.75f) < 0.001f);
+  }
+  ui.app.history().undo();  // the whole move is one step
+  CHECK(sm.slice_cuts.empty());
+  ui.app.history().redo();
+  CHECK(sm.slice_cuts.size() == 3);
+  // With R held too, ten pixels a step: one step goes further than the three before.
+  if (sm.slice_cuts.size() == 3) {
+    const float c1 = sm.slice_cuts[0];
+    ui.tap(twill::kRight, twill::kA | twill::kR);
+    ui.step(0);
+    CHECK_MSG(sm.slice_cuts[0] - c1 > 2 * (c1 - 0.25f), "%.4f then %.4f", c1, sm.slice_cuts[0]);
+    ui.app.history().undo();
+    CHECK(sm.slice_cuts.size() == 3 && sm.slice_cuts[0] == c1);
+  }
+  // A: slice 2 split in two, the second half chosen.
+  ui.tap(twill::kA);
+  CHECK(sm.slice_cuts.size() == 4 && iv.slice_selection() == 2);
+  if (sm.slice_cuts.size() == 4) CHECK(sm.slice_cuts[1] > sm.slice_cuts[0] && sm.slice_cuts[1] < sm.slice_cuts[2]);
+  // X: the panel; its first row joins the slice to the one before.
+  ui.tap(twill::kX);
+  CHECK(ui.app.inspector_open());
+  ui.tap(twill::kA);
+  CHECK(sm.slice_cuts.size() == 3 && iv.slice_selection() == 1 && !ui.app.inspector_open());
+  // Zooming leaves the slices alone; B goes back to the Sound page.
+  ui.tap(twill::kUp, 0, 4);
+  ui.tap(twill::kDown, 0, 2);
+  CHECK(sm.slice_cuts.size() == 3);
+  ui.tap(twill::kB);
+  CHECK(!iv.slices_open() && iv.find_row("Slices") < 0 && iv.find_row("Edit slices") >= 0);
+  // Back to At transients: the cuts go, and its Most slices row is back.
+  const int m = iv.find_row("Slicing mode");
+  for (int k = 0; k < 40 && iv.selection() != m; ++k) ui.tap(iv.selection() < m ? twill::kDown : twill::kUp);
+  ui.tap(twill::kLeft);
+  CHECK(sm.slice_cuts.empty() && sm.slice_transients && iv.find_row("Most slices") >= 0);
+}
+
+// The slice editor with a pointer: a click picks a slice, dragging a marker moves that slice's
+// start (one undo step), a double click splits, a right-click on a marker removes it, the wheel zooms.
+void test_ui_slices_pointer() {
+  UiDriver ui;
+  ui.app.show(twill::App::View::Instrument);
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Slice;
+  t.sampler.sample = "samples/Factory/49 Cymbal.wav";
+  t.sampler.slices = 4;
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  twill::InstrumentView& iv = ui.app.instrument();
+  const twill::SamplerSettings& sm = ui.app.project().tracks[0].sampler;
+  const int r = iv.find_row("Edit slices");
+  for (int k = 0; k < 40 && iv.selection() != r; ++k) ui.tap(iv.selection() < r ? twill::kDown : twill::kUp);
+  ui.tap(twill::kA);
+  ui.step(0);
+  CHECK(iv.slices_open());
+  const twill::Rect w = iv.edit_wave_rect();
+  CHECK(!w.empty());
+  if (w.empty()) return;
+  // Equal quarters, zoomed out to the whole sample (a little room either side): slice 3 is past the middle.
+  ui.click(w.x + w.w * 62 / 100, w.y + w.h / 2);
+  CHECK(iv.slice_selection() == 2);
+  // Drag slice 2's marker (a quarter of the way) to the right.
+  ui.pause();
+  const int x2 = w.x + int(std::lround(w.w * (0.25 + 0.02) / 1.04));
+  ui.drag(x2, w.y + w.h / 2, x2 + 40, w.y + w.h / 2);
+  CHECK_MSG(sm.slice_cuts.size() == 3 && sm.slice_cuts[0] > 0.26f, "%zu cuts, first %.3f", sm.slice_cuts.size(),
+            sm.slice_cuts.empty() ? 0.0f : sm.slice_cuts[0]);
+  ui.app.history().undo();
+  CHECK(sm.slice_cuts.empty());
+  ui.app.history().redo();
+  // A double click splits the slice under it, there.
+  ui.pause();
+  const int x4 = w.x + int(std::lround(w.w * (0.87 + 0.02) / 1.04));
+  ui.click(x4, w.y + w.h / 2);
+  ui.click(x4, w.y + w.h / 2);
+  CHECK_MSG(sm.slice_cuts.size() == 4 && std::fabs(sm.slice_cuts[3] - 0.87f) < 0.01f, "%zu cuts: %.3f %.3f %.3f %.3f",
+            sm.slice_cuts.size(), sm.slice_cuts[0], sm.slice_cuts[1], sm.slice_cuts[2], sm.slice_cuts.size() > 3 ? sm.slice_cuts[3] : 0.0f);
+  // A right-click on that new marker removes it.
+  ui.pause();
+  ui.click(x4, w.y + w.h / 2, 2);
+  CHECK(sm.slice_cuts.size() == 3);
+  // The wheel zooms in: the overview's box gets narrower, and nothing changes.
+  ui.pause();
+  ui.wheel(w.x + w.w / 2, w.y + w.h / 2, 3);
+  ui.step(0);
+  CHECK(sm.slice_cuts.size() == 3);
+}
+
+// A decaying tone with a few harmonics: what a sustain loop is found in. 220 Hz at 48 kHz: a
+// period of 218.18 frames.
+std::vector<float> loop_tone(int frames) {
+  std::vector<float> d(static_cast<size_t>(frames));
+  for (int i = 0; i < frames; ++i) {
+    const double t = double(i) / 48000, ph = 6.283185307 * 220 * t;
+    const double env = std::min(1.0, t * 50) * std::exp(-0.6 * t);
+    d[size_t(i)] = float(env * (0.5 * std::sin(ph) + 0.25 * std::sin(2 * ph + 0.3) + 0.12 * std::sin(3 * ph + 1.1)));
+  }
+  return d;
+}
+
+// The loop finder: in a tone, loops a whole number of periods long whose two ends match; in noise,
+// none at all.
+void test_loop_finder() {
+  auto s = std::make_shared<twill::SampleData>();
+  s->set_from_float(loop_tone(96000), 1);
+  const double period = twill::period_at(*s, 48000, 4096);
+  CHECK_MSG(std::fabs(period - 48000.0 / 220) < 0.5, "period %.2f", period);
+  const std::vector<twill::LoopCandidate> found = twill::find_loops(*s, 0, s->frames);
+  CHECK(!found.empty());
+  for (const twill::LoopCandidate& c : found) {
+    const double periods = (c.end - c.start) / (48000.0 / 220);
+    CHECK_MSG(std::fabs(periods - std::round(periods)) < 0.05 && c.error < 0.25f && c.start > 0 && c.end <= s->frames &&
+                  c.end - c.start >= 12000,
+              "%d-%d: %.3f periods, error %.3f", c.start, c.end, periods, c.error);
+  }
+  if (!found.empty()) CHECK_MSG(found[0].error < 0.1f && found[0].end - found[0].start >= 12000, "best %d-%d, error %.3f",
+                                found[0].start, found[0].end, found[0].error);
+  // Inside a part of it, the loops stay inside that part.
+  for (const twill::LoopCandidate& c : twill::find_loops(*s, 24000, 72000)) CHECK(c.start >= 24000 && c.end <= 72000);
+  // Noise has no loop worth having.
+  auto n = std::make_shared<twill::SampleData>();
+  std::vector<float> d(96000);
+  uint32_t r = 1;
+  for (float& v : d) r = r * 1664525u + 1013904223u, v = float(int32_t(r) >> 8) / float(1 << 23) * 0.5f;
+  n->set_from_float(d, 1);
+  CHECK(twill::find_loops(*n, 0, n->frames).empty());
+}
+
+// A Forward loop's crossfade: a ramp looped from a quarter to three quarters jumps at the seam
+// without one, and with 20 ms of crossfade the steps between samples stay small.
+void test_sampler_loop_crossfade() {
+  auto s = std::make_shared<twill::SampleData>();
+  std::vector<float> d(48000);
+  for (int i = 0; i < 48000; ++i) d[size_t(i)] = 0.8f * (float(i) / 48000 - 0.5f);
+  s->set_from_float(d, 1);
+  SamplerFixture f(s);
+  twill::SamplerSettings& sm = f.p.tracks[0].sampler;
+  sm.root = 60;
+  sm.loop = twill::LoopMode::Forward;
+  sm.loop_start = 0.25f, sm.loop_end = 0.75f;
+  f.p.tracks[0].level = 1;
+  f.p.tracks[0].tone.attack = 0;
+  f.p.clips[0].notes = {note_at(0, 60, Q * 8)};
+  auto biggest_step = [&] {
+    const std::vector<float> out = f.render(1.5f);
+    float most = 0;
+    for (size_t i = 2 * 4800; i + 2 < out.size(); i += 2) most = std::max(most, std::fabs(out[i + 2] - out[i]));
+    return most;
+  };
+  const float hard = biggest_step();
+  sm.set(twill::kParamLoopCrossfade, 20);
+  CHECK(sm.loop_xfade == 20 && twill::format_param(twill::kParamLoopCrossfade, 20) == "20 ms");
+  const float soft = biggest_step();
+  CHECK_MSG(hard > 0.1f && soft < 0.01f, "without %.4f, with %.4f", hard, soft);
+  // Saved and loaded.
+  twill::Project song;
+  twill::Track t;
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler = sm;
+  song.tracks.push_back(t);
+  std::vector<uint8_t> bytes = twill::save_project(song);
+  twill::Project back;
+  std::string err;
+  CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.tracks[0].sampler.loop_xfade == 20);
+}
+
+// The sample editor (Edit sample on a Sampler's Sound page): End moved with A held + Left (one
+// undo step), a loop turned on and found from the panel, then edited copies (normalized, cropped)
+// written as new files and put in the track, which undo takes back out.
+void test_ui_sample_editor() {
+  UiDriver ui;
+  {
+    std::vector<float> d = loop_tone(96000);
+    for (float& v : d) v *= 0.5f;  // quiet, to normalize
+    ui.platform.write_file("samples/tone.wav", twill::encode_wav16_channels(d.data(), int(d.size()), 48000, 1));
+  }
+  ui.app.show(twill::App::View::Instrument);
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Single;
+  t.sampler.sample = "samples/tone.wav";
+  ui.app.history().change_track(0, t);
+  ui.step(0);
+  twill::InstrumentView& iv = ui.app.instrument();
+  const twill::SamplerSettings& sm = ui.app.project().tracks[0].sampler;
+  const int r = iv.find_row("Edit sample");
+  CHECK(r >= 0 && iv.find_row("Edit slices") < 0);
+  for (int k = 0; k < 40 && iv.selection() != r; ++k) ui.tap(iv.selection() < r ? twill::kDown : twill::kUp);
+  ui.tap(twill::kA);
+  CHECK(iv.sample_editor_open() && iv.chosen_mark() == twill::InstrumentView::kMarkStart);
+  // End, a little earlier: one undo step.
+  ui.tap(twill::kRight);
+  CHECK(iv.chosen_mark() == twill::InstrumentView::kMarkEnd);
+  ui.tap(twill::kLeft, twill::kA, 3);
+  ui.step(0);
+  CHECK_MSG(sm.end < 0.999f && sm.end > 0.9f, "end %.4f", sm.end);
+  ui.app.history().undo();
+  CHECK(sm.end == 1);
+  ui.app.history().redo();
+  // The panel: Loop to Forward, then Find a loop.
+  ui.tap(twill::kX);
+  CHECK(ui.app.inspector_open());
+  ui.tap(twill::kRight);
+  CHECK(sm.loop == twill::LoopMode::Forward);
+  ui.tap(twill::kDown);
+  ui.tap(twill::kA);
+  CHECK(!ui.app.inspector_open() && iv.chosen_mark() == twill::InstrumentView::kMarkLoopEnd);
+  {
+    const double la = sm.loop_start * 96000, lb = sm.loop_end * 96000, periods = (lb - la) / (48000.0 / 220);
+    CHECK_MSG(sm.loop_start > 0 && std::fabs(periods - std::round(periods)) < 0.05 && lb <= sm.end * 96000 + 1,
+              "loop %.0f-%.0f, %.3f periods", la, lb, periods);
+  }
+  ui.step(0);
+  CHECK(!iv.tuner_rect().empty());  // a loop point chosen: the tuner shows
+  // A + L + Left/Right: exactly a sample, not snapped (ten with R too).
+  {
+    auto lb = [&] { return int(sm.loop_end * 96000); };  // as the editor reads it (frame_of)
+    const int was = lb();
+    ui.tap(twill::kLeft, twill::kA | twill::kL);
+    ui.step(0);
+    CHECK_MSG(lb() == was - 1, "loop end %d, was %d", lb(), was);
+    ui.tap(twill::kLeft, twill::kA | twill::kL | twill::kR);
+    ui.step(0);
+    CHECK_MSG(lb() == was - 11, "loop end %d, was %d", lb(), was);
+    ui.app.history().undo();
+    ui.app.history().undo();
+    ui.step(0);
+    CHECK(lb() == was);
+  }
+  // Normalize: a copy, louder, in the track; the original untouched; undo goes back to it.
+  ui.tap(twill::kX);
+  for (int k = 0; k < 3; ++k) ui.tap(twill::kDown);  // Loop, Find a loop, Crossfade, (heading), Normalize
+  ui.tap(twill::kA);
+  CHECK_MSG(sm.sample == "samples/Edited/tone edit 1.wav", "%s", sm.sample.c_str());
+  if (auto e = ui.app.load_sample(sm.sample)) {
+    float peak = 0;
+    for (int i = 0; i < e->frames; ++i) peak = std::max(peak, std::fabs(e->at(i, 0)));
+    CHECK_MSG(std::fabs(peak - 0.966f) < 0.01f && e->frames == 96000, "peak %.3f", peak);
+  } else {
+    CHECK(false);
+  }
+  CHECK(iv.sample_editor_open());
+  ui.app.history().undo();
+  ui.step(0);
+  CHECK(sm.sample == "samples/tone.wav" && iv.sample_editor_open());
+  // Crop to Start and End: half the sample, the loop moved with it.
+  {
+    twill::Track c = ui.app.project().tracks[0];
+    c.sampler.start = 0.25f, c.sampler.end = 0.75f;
+    c.sampler.loop_start = 0.4f, c.sampler.loop_end = 0.6f;
+    ui.app.history().change_track(0, c);
+    ui.step(0);
+  }
+  ui.tap(twill::kX);
+  for (int k = 0; k < 4; ++k) ui.tap(twill::kDown);
+  ui.tap(twill::kA);
+  CHECK_MSG(sm.sample == "samples/Edited/tone edit 2.wav", "%s", sm.sample.c_str());  // edit 1 is still there
+  if (auto e = ui.app.load_sample(sm.sample)) {
+    CHECK_MSG(e->frames == 48000, "%d frames", e->frames);
+    CHECK(sm.start == 0 && sm.end == 1);
+    CHECK_MSG(std::abs(int(sm.loop_start * 48000) - (38400 - 24000)) <= 1 && std::abs(int(sm.loop_end * 48000) - (57600 - 24000)) <= 1,
+              "loop %.4f-%.4f", sm.loop_start, sm.loop_end);
+  } else {
+    CHECK(false);
+  }
+  ui.tap(twill::kB);
+  CHECK(!iv.sample_editor_open() && iv.find_row("Edit sample") >= 0);
+}
+
+// The chiptune arpeggio's pattern (Timbre) and chord (Harmonics), and the chord engine's chord, are
+// read by the macro oscillator in steps with a little memory at each edge: at Timbre 50%, coming
+// from below, it played "Down, 4 octaves" while the Sound page said "Up-down, 1 octave". Twill
+// hands it the middle of the step shown, which it reads as that step from either side.
+void test_macro_steps_match_names() {
+  for (int i = 0; i <= 1000; ++i) {
+    const float v = i / 1000.0f;
+    for (int from : {0, 11}) {
+      stmlib::HysteresisQuantizer2 pattern;
+      pattern.Init(12, 0.075f, false);
+      pattern.Process(from / 11.0f);
+      const int shown = std::min(11, int(v * 12));
+      CHECK_MSG(pattern.Process(twill::stepped_timbre(7, v)) == shown, "timbre %.3f from %d", v, from);
+      stmlib::HysteresisQuantizer2 chord;
+      chord.Init(11, 0.075f, false);
+      chord.Process(from / 11.0f * 1.02f);
+      const int chord_shown = std::min(10, int(v * 1.02f * 11));
+      CHECK_MSG(chord.Process(twill::stepped_harmonics(14, v) * 1.02f) == chord_shown, "harmonics %.3f from %d", v, from);
+    }
+  }
+  twill::Track t;
+  t.instrument = twill::InstrumentType::Macro;
+  t.macro.engine = 7;
+  CHECK(twill::format_track_param(t, twill::kParamTimbre, 0.5f) == "Up-down, 1 octave");
+  CHECK(twill::stepped_timbre(3, 0.5f) == 0.5f && twill::stepped_harmonics(3, 0.37f) == 0.37f);  // other engines: as set
+}
+
+// Glide time: a one-voice synth sliding up an octave gets there within a short glide time, and is
+// still well short of it a quarter of a second into a long one.
+void test_glide_time() {
+  auto crossings_after_glide = [](float glide) {
+    twill::Project p = make_project();
+    twill::Track& t = p.tracks[0];
+    t.instrument = twill::InstrumentType::Macro;
+    t.voices = 1;
+    t.macro.glide = glide;
+    t.macro.timbre = 0, t.macro.harmonics = 0, t.macro.morph = 0;
+    t.tone.amp_mode = 1, t.tone.attack = 0, t.tone.sustain = 1;
+    twill::Note a = note_at(0, 48, Q), b = note_at(Q, 60, 4 * Q);
+    b.glide = true;
+    p.clips[0].notes = {a, b};
+    const std::vector<float> out = render(p, 1.0f);
+    const size_t from = size_t((60.0 / p.tempo + 0.25) * kRate), to = from + kRate / 10;
+    int n = 0;
+    for (size_t i = from; i < to; ++i) n += (out[2 * i] < 0) != (out[2 * i + 2] < 0);
+    return n;
+  };
+  const int quick = crossings_after_glide(0), slow = crossings_after_glide(1);
+  CHECK_MSG(quick > 1.4 * slow && slow > 0, "crossings: short glide %d, long %d", quick, slow);
+  CHECK(std::fabs(twill::glide_seconds(0.5f) - 0.18f) < 1e-4f && twill::glide_seconds(0) < 0.011f && twill::glide_seconds(1) > 3);
+  twill::Track t;
+  t.instrument = twill::InstrumentType::Macro;
+  CHECK(twill::format_track_param(t, twill::kParamGlideTime, 0.5f) == "180 ms");
+}
+
+// The Sound page's explanations: every synth engine says what it is and what its three main
+// controls do, and a Slicer's Root note row explains itself as the first slice's note.
+void test_sound_help() {
+  twill::Track t;
+  t.instrument = twill::InstrumentType::Macro;
+  for (int e = 0; e < twill::PlaitsVoice::kNumEngines; ++e) {
+    t.macro.engine = e;
+    for (twill::ParamId id : {twill::kParamHarmonics, twill::kParamTimbre, twill::kParamMorph})
+      CHECK_MSG(!twill::sound_help(t, "", id).empty(), "engine %d param %d", e, int(id));
+    CHECK_MSG(!twill::sound_help(t, "Engine", twill::kParamNone).empty(), "engine %d", e);
+  }
+  CHECK(!twill::sound_help(t, "    depth", twill::kParamNone).empty());
+  CHECK(twill::sound_help(t, "No such row", twill::kParamNone).empty());
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Slice;
+  CHECK(twill::sound_help(t, "First slice on", twill::kParamRootNote).find("slice 1") != std::string::npos);
+}
+
 void test_ui_browser_up_a_folder() {
   UiDriver ui;
   ui.tap(twill::kLeft, twill::kSelect);  // arrangement -> mixer
@@ -3539,6 +4081,67 @@ void test_ui_arrange_no_repeat() {
   ui.tap(twill::kB, twill::kSelect);  // and the length
   c = ui.app.project().find_clip(pl.clip_id);
   CHECK(c && c->length == loop && ui.app.project().tracks[0].arrangement[0].length == pl.length);
+}
+
+// Unlinking in the roll's Clip panel: its first row, "Linked to 1 other", shown for a clip placed
+// more than once (the arrangement's clip panel has it too); A gives this placement a clip of its
+// own, the same notes, and the roll shows it. One undo step links it back.
+void test_ui_arrange_make_unique() {
+  UiDriver ui;  // the cursor starts on the Kick's clip (one bar, played for eight)
+  const twill::Placement pl = ui.app.project().tracks[0].arrangement[0];
+  {
+    std::vector<twill::Placement> arr = ui.app.project().tracks[0].arrangement;
+    arr.push_back(twill::Placement{pl.start + pl.length, pl.clip_id, 0, pl.length});
+    ui.app.history().set_arrangement(0, arr);
+  }
+  const size_t notes = ui.app.project().find_clip(pl.clip_id)->notes.size();
+  ui.tap(twill::kX);
+  ui.tap(twill::kRight);
+  ui.tap(twill::kX);
+  CHECK(ui.app.inspector_selection() == 0 && ui.app.inspector_fields()[0].label == "Linked to 1 other");
+  CHECK(ui.go_to_row("Linked to 1 other"));
+  ui.tap(twill::kA);
+  const auto& arr = ui.app.project().tracks[0].arrangement;
+  CHECK(arr.size() == 2);
+  if (arr.size() != 2) return;
+  CHECK(arr[0].clip_id != arr[1].clip_id && (arr[0].clip_id == pl.clip_id) != (arr[1].clip_id == pl.clip_id));
+  const twill::Clip* a = ui.app.project().find_clip(arr[0].clip_id);
+  const twill::Clip* b = ui.app.project().find_clip(arr[1].clip_id);
+  CHECK(a && b && a->notes.size() == notes && b->notes.size() == notes && a->length == b->length);
+  CHECK(arr[0].start == pl.start && arr[0].length == pl.length && arr[0].offset == pl.offset);
+  CHECK(ui.app.open_placement() && ui.app.open_placement()->clip_id == arr[0].clip_id && arr[0].clip_id != pl.clip_id);
+  // Unique now: the panel doesn't offer it again.
+  ui.tap(twill::kX);
+  CHECK(!ui.go_to_row("Linked to 1 other"));
+  ui.tap(twill::kX, twill::kSelect);
+  ui.tap(twill::kB, twill::kSelect);  // one undo: linked again
+  const auto& back = ui.app.project().tracks[0].arrangement;
+  CHECK(back.size() == 2 && back[0].clip_id == pl.clip_id && back[1].clip_id == pl.clip_id);
+}
+
+// L + Y in the arrangement unlinks the clip under the cursor (it gets a clip of its own) instead of
+// duplicating it; on a clip that isn't linked it does nothing. One undo step links it back.
+void test_ui_arrange_unlink_keys() {
+  UiDriver ui;  // the cursor starts on the Kick's clip
+  const twill::Placement pl = ui.app.project().tracks[0].arrangement[0];
+  {
+    std::vector<twill::Placement> arr = ui.app.project().tracks[0].arrangement;
+    arr.push_back(twill::Placement{pl.start + pl.length, pl.clip_id, 0, pl.length});
+    ui.app.history().set_arrangement(0, arr);
+  }
+  ui.tap(twill::kY, twill::kL);
+  ui.step(0);
+  const auto& arr = ui.app.project().tracks[0].arrangement;
+  CHECK_MSG(arr.size() == 2, "%zu placements", arr.size());  // not duplicated
+  if (arr.size() != 2) return;
+  CHECK(arr[0].clip_id != pl.clip_id && arr[1].clip_id == pl.clip_id);
+  // Again: not linked now, so nothing changes.
+  const uint32_t own = arr[0].clip_id;
+  ui.tap(twill::kY, twill::kL);
+  ui.step(0);
+  CHECK(arr.size() == 2 && arr[0].clip_id == own);
+  ui.tap(twill::kB, twill::kSelect);  // one undo: linked again
+  CHECK(arr.size() == 2 && arr[0].clip_id == pl.clip_id && arr[1].clip_id == pl.clip_id);
 }
 
 // A new clip stretched with A + Right gets a longer loop, not repeats; shrinking it leaves the loop,
@@ -6340,6 +6943,19 @@ int main(int argc, char** argv) {
       {"ui_screenshot_on_request", test_ui_screenshot_on_request},
       {"ui_quit_menu", test_ui_quit_menu},
       {"ui_quitting", test_ui_quitting},
+      {"kit_slot_attack", test_kit_slot_attack},
+      {"sampler_slices_by_hand", test_sampler_slices_by_hand},
+      {"ui_slices_by_hand", test_ui_slices_by_hand},
+      {"ui_slices_pointer", test_ui_slices_pointer},
+      {"ui_sample_editor", test_ui_sample_editor},
+      {"loop_finder", test_loop_finder},
+      {"glide_time", test_glide_time},
+      {"sound_help", test_sound_help},
+      {"ui_arrange_make_unique", test_ui_arrange_make_unique},
+      {"ui_arrange_unlink_keys", test_ui_arrange_unlink_keys},
+      {"macro_steps_match_names", test_macro_steps_match_names},
+      {"sampler_loop_crossfade", test_sampler_loop_crossfade},
+      {"ui_kit_has_no_envelope", test_ui_kit_has_no_envelope},
 #if TWILL_PLUGINS
       {"plugin_track_plays", test_plugin_track_plays},
       {"plugin_on_a_helper", test_plugin_on_a_helper},

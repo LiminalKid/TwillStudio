@@ -173,6 +173,7 @@ class Engine {
     bool one_shot = false;     // a kit drum: plays to the end of its sample, whatever the note length
     float fade = 1;            // a kit slot's decay: the level now, and its fall per grid block
     float fade_per_block = 1;
+    float kit_attack = -1;     // a kit drum: its slot's attack, in place of the track's envelope
     int zone = -1;             // a multisample's: its zone in the snapshot track's zones
     int cut_left = 0;          // cut off for a new note: samples of its fade-out to go (0: not cut)
   };
@@ -200,7 +201,7 @@ class Engine {
     int tl = 0;
     float meter = 0;
   };
-  void render_voice(Voice& v, int n, bool grid_start, bool grid_end, float glide_step, VoiceOut& out);
+  void render_voice(Voice& v, int n, bool grid_start, bool grid_end, VoiceOut& out);
   // The voices sounding in the grid block being rendered (indices into voices_) and their output.
   std::vector<int> jobs_;
   std::vector<VoiceOut> job_out_;
@@ -222,7 +223,6 @@ class Engine {
   std::vector<std::thread> workers_;
   std::atomic<int> job_n_{0};  // (atomic only because a late thread may read them as they change)
   std::atomic<bool> job_grid_start_{false}, job_grid_end_{false};
-  std::atomic<float> job_glide_{0};
   alignas(64) std::atomic<uint64_t> job_state_{0};  // block << 32 | count << 16 | next
   alignas(64) std::atomic<int> job_done_{0};
   alignas(64) std::atomic<bool> in_callback_{false};

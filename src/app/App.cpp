@@ -178,6 +178,45 @@ void App::open(int track, const Placement& pl) {
   invalidate_all();
 }
 
+std::string App::linked_label(int placements) {
+  const int others = placements - 1;
+  return "Linked to " + std::to_string(others) + (others == 1 ? " other" : " others");
+}
+
+bool App::unlink_clip(int track, Tick start, bool quiet) {
+  if (track < 0 || track >= int(project_.tracks.size())) return false;
+  const std::vector<Placement> arr = project_.tracks[size_t(track)].arrangement;
+  int pi = -1;
+  for (size_t i = 0; i < arr.size(); ++i)
+    if (arr[i].start == start) pi = int(i);
+  if (pi < 0) return false;
+  const Clip* c = project_.find_clip(arr[size_t(pi)].clip_id);
+  if (!c || project_.placements_of(c->id) < 2) return false;
+  const Clip old = *c;
+  history_.begin_group();
+  // A new clip (add_clip places it too; the arrangement is put back as it was, with this placement
+  // playing the new clip).
+  const uint32_t id = history_.add_clip(track, old.length, start);
+  if (id) {
+    Clip copy = old;  // its notes, lanes and name
+    copy.id = id;
+    copy.track = track;
+    history_.change_clip(copy);
+    std::vector<Placement> now = arr;
+    now[size_t(pi)].clip_id = id;
+    history_.set_arrangement(track, now);
+    if (open_[size_t(track)].start == start && open_[size_t(track)].clip_id == old.id) open_[size_t(track)].clip_id = id;
+  }
+  history_.end_group();
+  if (!id) {
+    if (!quiet) message("Couldn't unlink it");
+    return false;
+  }
+  if (!quiet) message("Unlinked: changing this clip leaves the others alone");
+  invalidate_all();
+  return true;
+}
+
 void App::toggle_recording() {
   recording_ = !recording_;
   message(recording_ ? "Recording from MIDI: play to record into the clip" : "Recording off");
@@ -701,6 +740,7 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
                       name_cursor_ = int(name_draft_.size());
                       invalidate_all();
                     }});
+  fields.back().opens = true;
   fields.push_back({"New project", [] { return std::string("press A"); }, nullptr, [this] {
                       if (!confirm_discard("start a new project")) return;
                       new_project();
@@ -728,6 +768,7 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
                       }
                       open_inspector("Load a project", std::move(list));
                     }});
+  fields.back().opens = true;
   fields.push_back({"Save", [] { return std::string("press A"); }, nullptr, [this] {
                       if (save_project_file()) message("Saved \"" + project_.name + "\"");
                     }});
@@ -736,7 +777,9 @@ void App::add_song_fields(std::vector<InspectorField>& fields) {
 // Getting the music out: the song, or each track, as WAV files.
 void App::add_render_fields(std::vector<InspectorField>& fields) {
   fields.push_back({"Render to WAV", [] { return std::string("press A"); }, nullptr, [this] { ask_render(false); }});
+  fields.back().opens = true;
   fields.push_back({"Render stems", [] { return std::string("press A"); }, nullptr, [this] { ask_render(true); }});
+  fields.back().opens = true;
 }
 
 // MIDI: recording from a keyboard, the clock, and the devices connected.
@@ -2274,7 +2317,9 @@ void App::draw_hint_bar(Canvas& c) {
                                         : mixer_->hints();
     // With no button held, say where the settings are, second so that small screens show it too:
     // the panel is where to find everything else.
-    if (!input_.any_held()) hints.insert(hints.begin() + std::min<size_t>(1, hints.size()), {"Sel+X", "settings"});
+    // Not in the slice or sample editor, where X is its own panel and the bar is full.
+    const bool slice_editor = view_ == View::Instrument && instrument_->editor_open();
+    if (!input_.any_held() && !slice_editor) hints.insert(hints.begin() + std::min<size_t>(1, hints.size()), {"Sel+X", "settings"});
   }
   // A message takes the right end; hints fill from the left, most important first, and stop
   // before they would run into it or off the screen. Each hint is its buttons as a keycap, then
@@ -2467,7 +2512,7 @@ void App::draw_inspector(Canvas& c) {
       v = fit_text(action_f, v, r.right() - u(12) - (x + u(12)));
       c.text(action_f, r.right() - u(12) - action_f.measure(v.c_str()), base, v.c_str(), quiet);
     } else {
-      const std::string label = caps(field.label);
+      const std::string label = caps(field.label) + (field.opens ? "..." : "");
       const float label_end = c.text(label_f, r.x + u(12), base, label.c_str(), quiet, sp);
       // A long value (the MIDI devices, a file name) is cut short rather than run into the label.
       v = fit_text(value_f, v, r.right() - u(12) - (label_end + u(12)));

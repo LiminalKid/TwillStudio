@@ -8,7 +8,6 @@ namespace twill {
 
 namespace {
 
-constexpr float kGlideSeconds = 0.06f;
 constexpr float kQuietLevel = 1e-4f;
 constexpr int kQuietBlocksToFree = Engine::kSampleRate / 10 / Engine::kSubBlock;  // 100 ms of silence
 constexpr int kMaxRingSamples = Engine::kSampleRate * 10;  // a released voice is freed after 10 s
@@ -46,6 +45,7 @@ float get_param(const Settings& s, ParamId id) {
     switch (id) {  // SnapSampler has no getter; these are the modulatable ones
       case kParamSampleStart: return s.sampler.start;
       case kParamFineTune: return s.sampler.fine;
+      case kParamTranspose: return float(s.sampler.transpose);
       default: return 0;
     }
   }
@@ -399,6 +399,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
   v.choke = 0;
   v.fade = 1;
   v.fade_per_block = 1;
+  v.kit_attack = -1;
   v.done = false;
   v.dir = 1;
   const SampleData* smp = nullptr;
@@ -408,6 +409,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
   float la = sm.loop_start, lb = sm.loop_end;
   bool reverse = sm.reverse;
   int frames_a = -1, frames_b = -1, frames_la = -1, frames_lb = -1;  // multi: in frames, not fractions
+  float xfade_ms = 0;  // a single sample's loop crossfade
 
   switch (sm.mode) {
     case SamplerMode::Multi: {
@@ -429,11 +431,12 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
     case SamplerMode::Single:
       smp = t.sample;
       semitones = n.pitch - sm.root + sm.fine;
+      xfade_ms = sm.loop_xfade;
       break;
     case SamplerMode::Slice: {
       smp = t.sample;
       const int i = n.pitch - sm.root;
-      if (sm.slice_transients && t.sample) {
+      if (!t.slice_points.empty() && t.sample) {  // at transients, or by hand
         const std::vector<int>& pts = t.slice_points;
         if (i < 0 || i + 1 >= int(pts.size())) return false;
         a = float(pts[size_t(i)]) / t.sample->frames;
@@ -445,7 +448,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
         b = a + w;
       }
       la = a, lb = b;  // a loop, if on, stays inside the slice
-      semitones = sm.fine;
+      semitones = sm.transpose + sm.fine;
       break;
     }
     case SamplerMode::Kit: {
@@ -459,6 +462,7 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
       v.send_add[1] = sm.kit[i].send_delay;
       v.send_add[2] = sm.kit[i].send_reverb;
       v.choke = sm.kit[i].choke;
+      v.kit_attack = sm.kit[i].attack;
       if (const float secs = kit_decay_seconds(sm.kit[i].decay); secs > 0)
         v.fade_per_block = std::pow(0.001f, float(kSubBlock) / (secs * float(kSampleRate)));  // -60 dB in secs
       a = 0, b = 1, la = 0, lb = 1;
@@ -481,6 +485,9 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
     v.loop_b = std::max(v.loop_a + 1, std::min(v.end, frames_lb));
   }
   v.loop = loop;
+  // A crossfade fits the loop and the audio before it (what it fades in from).
+  if (xfade_ms > 0 && loop == LoopMode::Forward)
+    v.xfade = std::max(0, std::min({int(xfade_ms * kSampleRate / 1000), v.loop_b - v.loop_a, v.loop_a}));
   v.inc = v.base_inc = std::pow(2.0, semitones / 12.0);
   if (reverse) {
     v.pos = v.end - 1;
@@ -510,6 +517,7 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   v.started = clock_;  // clock_ is the start of the current sub-block
   v.live = false;
   v.one_shot = false;
+  v.kit_attack = -1;
   v.zone = zone;
   if (!legato) {  // a legato note carries its modulators on, as it does the amp envelope
     v.mod_started = clock_;
@@ -967,7 +975,7 @@ void Engine::update_modulators(Voice& v, const SnapTrack& t) {
 // One voice's grid block (n samples): its sound after the track's level and pan, and its sends,
 // into `out`, for render_block to add up in voice order. Touches only the voice and `out`, and
 // reads what render_block set up for the block, so voices can render on several threads at once.
-void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float glide_step, VoiceOut& out) {
+void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, VoiceOut& out) {
   float main[kSubBlock], aux[kSubBlock], vl[kSubBlock], vr[kSubBlock];
   const SnapTrack& t = snap_->tracks[size_t(v.track)];
   const int tl = v.track < kMaxTracks ? v.track : 0;
@@ -998,6 +1006,15 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
       set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
     }
   }
+  if (v.kit_attack >= 0) {
+    // A kit drum has no track envelope: its own attack, then it plays on (its slot's decay and the
+    // sample's end shorten it). Release is only for Stop.
+    const ToneSettings plain;
+    set.tone.attack = v.kit_attack;
+    set.tone.decay = plain.decay;
+    set.tone.sustain = 1;
+    set.tone.release = plain.release;
+  }
   if (grid_start) v.tone.set(set.tone, float(kSampleRate));
   float env_from = 1, env_to = 1;
   const bool use_adsr = v.instrument == InstrumentType::Sampler || set.tone.amp_mode == 1;
@@ -1015,7 +1032,11 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, float
   }
 
   if (v.instrument == InstrumentType::Macro) {
-    if (grid_start) v.glide_note += (v.pitch_target - v.glide_note) * glide_step;
+    if (grid_start && v.glide_note != v.pitch_target) {
+      // Most of the way there (95%) in the track's glide time: a third of it per step of e.
+      const float step = 1.0f - std::exp(-3.0f * float(kSubBlock) / (glide_seconds(set.macro.glide) * kSampleRate));
+      v.glide_note += (v.pitch_target - v.glide_note) * step;
+    }
     MacroParams p = macro_params_for(set.macro, set.tone, v.glide_note + pitch_offset);
     // With the ADSR in charge the low-pass gate stays open and the envelope is applied here, as
     // a plain amplifier: the gate's own slow closing would otherwise smooth the envelope away
@@ -1201,9 +1222,8 @@ void Engine::claim_jobs() {
     // changes them while a job of the block is still to be taken.
     const int n = job_n_.load(std::memory_order_relaxed);
     const bool gs = job_grid_start_.load(std::memory_order_relaxed), ge = job_grid_end_.load(std::memory_order_relaxed);
-    const float glide = job_glide_.load(std::memory_order_relaxed);
     if (!job_state_.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
-    render_voice(*voices_[size_t(jobs_[next])], n, gs, ge, glide, job_out_[next]);
+    render_voice(*voices_[size_t(jobs_[next])], n, gs, ge, job_out_[next]);
     job_done_.fetch_add(1, std::memory_order_release);
   }
 }
@@ -1306,7 +1326,6 @@ void Engine::render_block(float* out, int frames) {
 
   const bool playing = playing_.load();
   const double tps = tempo() * kTicksPerQuarter / (60.0 * kSampleRate);
-  const float glide_step = 1.0f - std::exp(-float(kSubBlock) / (kGlideSeconds * kSampleRate));
   float bus_chorus[2 * kSubBlock], bus_delay[2 * kSubBlock], bus_reverb[2 * kSubBlock];
   float peaks[kMaxTracks] = {};
   float master_peak = 0;
@@ -1416,10 +1435,9 @@ void Engine::render_block(float* out, int frames) {
       job_n_.store(n, std::memory_order_relaxed);
       job_grid_start_.store(grid_start, std::memory_order_relaxed);
       job_grid_end_.store(grid_end, std::memory_order_relaxed);
-      job_glide_.store(glide_step, std::memory_order_relaxed);
       render_jobs();
     } else {
-      for (int k = 0; k < n_jobs_; ++k) render_voice(*voices_[size_t(jobs_[k])], n, grid_start, grid_end, glide_step, job_out_[k]);
+      for (int k = 0; k < n_jobs_; ++k) render_voice(*voices_[size_t(jobs_[k])], n, grid_start, grid_end, job_out_[k]);
     }
     for (int k = 0; k < n_jobs_; ++k) {
       const VoiceOut& vo = job_out_[k];
