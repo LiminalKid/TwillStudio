@@ -276,7 +276,10 @@ std::string format_param(ParamId id, float v) {
       return b;
     }
     case kParamAttack: case kParamDecayTime: case kParamRelease: time(env_seconds(v)); return b;
-    case kParamGlideTime: time(glide_seconds(v)); return b;
+    case kParamGlideTime:
+      if (v <= 0) return "Off";
+      time(glide_seconds(v));
+      return b;
     case kParamPan: std::snprintf(b, sizeof b, "%+.0f", v * 100); return b;
     case kParamEqLow: case kParamEqMid: case kParamEqHigh:
       std::snprintf(b, sizeof b, "%+.1f dB", v * 12); return b;

@@ -271,7 +271,8 @@ fixed-size arrays with the UI. Instead:
 - *As built:* on a one-voice macro track every note retriggers, including a note that starts
   exactly where the last one ended. A note with **glide** slurs into the next pitch with no
   retrigger. **Polyphony: Legato** (one step below 1; stored as 0) slurs every overlapping or touching
-  note without sliding. In ADSR mode the low-pass gate stays open and the ADSR is a plain amplifier
+  note, sliding over the track's Glide time, whatever the notes' own Glide says (since 2026-12-19;
+  before, only notes with Glide on slid). In ADSR mode the low-pass gate stays open and the ADSR is a plain amplifier
   after it; a retrigger restarts the attack from zero, ramping down to it over one grid block.
 - *As built (device):* the whole engine averages about 37% of one Brick Pro core on the demo song
   with effects. Plaits itself is about 2% per voice; that song keeps about 14 voices sounding.
@@ -454,6 +455,11 @@ plus 4 **modulator** slots.
     how long a glide takes to get most of the way (95%) to the new note, 10 ms to 3 s, exponential;
     180 ms at the middle, which is what every glide was before (track chunk version 19). Asked for on
     Reddit, for long slow glides.
+    *Changed 2026-12-19:* on a **Legato** track every touching note glides. It showed a Glide time
+    that did nothing until each note had its own Glide on. Glide time 0 is **Off** (joined, not slid),
+    and the piano roll's note panel says "Legato: all". Track chunk version 21: in an older song a
+    Legato track with no gliding notes opens with Glide time Off, so it sounds as it did; one with
+    some keeps its time, and all its touching notes slide now. An older Legato sound preset opens Off.
   - **Unlinking a clip** (a clip placed more than once is linked: editing one changes all; asked
     for on Reddit, as Copy and Paste was the only way). By the time notes are being edited the link
     is easily forgotten, so the roll says so: "LINKED x2" at the right end of its ruler, and the
@@ -714,6 +720,13 @@ open the filter is), with how long the note lasts. Chiptune Arp shows the app's 
   random; free 0.05–20 Hz or synced 4 bars to 1/16), velocity and key tracking, each to pitch
   (±24 semitones) or a continuous sound setting, with a signed depth.
   Order of application: track setting, then automation lane, then the note's lock, then modulators.
+  A Sampler's Start, Fine tune and Transpose count only as a note starts: a lane for one gives each note
+  its value where the note is in the clip, and a note already sounding keeps its own (fixed 2026-12-19;
+  before, these lanes did nothing). Modulators on a Sampler's Start and Fine tune work since 2026-12-19
+  too: **Start** moves where a note starts by the modulators' values as it starts (velocity, key, a
+  running LFO), at full depth by the whole region from Start to End, or the slice, drum or zone, never
+  outside it, and past a loop's end it goes round; **Fine tune** bends the note while it sounds, a
+  semitone at full depth.
 - *As built (0.8.1):* **sound presets and kits.** The sound view's second and third rows ("Load a sound
   preset" and "Save as a sound preset", or "Load a kit" and "Save the kit"; Multi mode's preset row is
   "Library preset", so the two aren't confused), keep a track's whole sound (copy_sound(): the instrument, engine or sampler settings, kit

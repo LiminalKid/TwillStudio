@@ -126,7 +126,7 @@ std::string voices_label(int voices);
 float cutoff_hz(float v);      // 0-1 to 20 Hz - 20 kHz
 float env_seconds(float v);
 // A glide's time (most of the way there) from its setting: 10 ms to 3 s; 180 ms at 0.5, as glides
-// always were before there was a setting.
+// always were before there was a setting. 0 is Off (track chunk version 21): notes join without sliding.
 float glide_seconds(float v);
 float env_value(float seconds);  // env_seconds' inverse, kept in range
 // A kit slot's decay: the time a hit takes to fade by 60 dB, 20 ms to about 3.6 s; 0 at 1, which
@@ -149,7 +149,7 @@ struct Note {
   uint8_t pitch = 60;
   uint8_t velocity = 100;
   uint8_t probability = 100;  // percent
-  bool glide = false;         // mono tracks: slide from the previous note without retriggering
+  bool glide = false;         // one-voice tracks: slide from the previous note without retriggering (Legato: every note does)
   uint8_t num_locks = 0;
   ParamLock locks[kMaxLocksPerNote];
 
@@ -235,7 +235,7 @@ struct MacroSettings {
   float fm_amount = 0, timbre_amount = 0, morph_amount = 0;
   MacroOutput output = MacroOutput::Main;
   ArpRate arp_rate = ArpRate::Sixteenth;  // the chiptune engine's arpeggio (track chunk version 9)
-  float glide = 0.5f;  // a one-voice track's glide time, 0..1 (glide_seconds; track chunk version 19)
+  float glide = 0.5f;  // a one-voice track's glide time, 0..1 (glide_seconds; track chunk version 19; 0: Off)
   bool operator==(const MacroSettings& o) const;
   float get(ParamId id) const;
   void set(ParamId id, float value);

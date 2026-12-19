@@ -171,7 +171,7 @@ std::vector<InstrumentView::Row> InstrumentView::rows() {
       app.history().set_track_flags(track, tr.mute, tr.solo, tr.voices + step);
     };
     out.push_back(voices);
-    // One note at a time: how long a glide takes (a note with Glide on, or every note when legato).
+    // One note at a time: how long a glide takes (a note with Glide on, or every touching note when legato).
     if (t.instrument == InstrumentType::Macro && t.voices <= 1) out.push_back(param_row(kParamGlideTime));
   }
 

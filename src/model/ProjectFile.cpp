@@ -9,7 +9,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 10, kTrakVersion = 20, kClipVersion = 2;
+constexpr uint16_t kProjVersion = 10, kTrakVersion = 21, kClipVersion = 2;
 
 class Writer {
  public:
@@ -326,6 +326,7 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
   Project p;
   p.tracks.clear();
   bool have_proj = false;
+  std::vector<size_t> old_legato;  // legato tracks from before version 21, looked at once the clips are read
   uint16_t proj_version = 0;
 #if TWILL_PLUGINS
   std::vector<std::pair<size_t, PluginSettings>> plugs;  // PLUG chunks, put on their tracks at the end
@@ -480,7 +481,11 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (version >= 18) t.sampler.loop_xfade = std::max(0.0f, std::min(500.0f, r.f32()));
       if (version >= 19) t.macro.glide = std::max(0.0f, std::min(1.0f, r.f32()));
       if (version >= 20) t.sound_preset = r.str();
-      if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) p.tracks.push_back(std::move(t));
+      if (version < 21 && t.macro.glide <= 0) t.macro.glide = 0.01f;  // the shortest glide then, Off now
+      if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) {
+        if (version < 21 && t.voices == 0) old_legato.push_back(p.tracks.size());
+        p.tracks.push_back(std::move(t));
+      }
     } else if (std::memcmp(tag, "CLIP", 4) == 0) {
       Clip cl;
       const uint16_t version = r.u16();
@@ -557,6 +562,15 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       for (Lane& lane : cl.lanes)
         if (lane.param == kParamDelayTime)
           for (LanePoint& pt : lane.points) pt.value = move(pt.value);
+  }
+  // Before version 21 a legato track's notes slid only with their own Glide on. With none on, it
+  // keeps its sound: Glide time Off.
+  for (size_t i : old_legato) {
+    bool glides = false;
+    for (const Clip& cl : p.clips)
+      if (size_t(cl.track) == i)
+        for (const Note& n : cl.notes) glides |= n.glide;
+    if (!glides) p.tracks[i].macro.glide = 0;
   }
 #if TWILL_PLUGINS
   for (auto& [track, pl] : plugs)

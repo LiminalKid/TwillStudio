@@ -149,7 +149,8 @@ std::string sound_help(const Track& t, const std::string& label_in, ParamId para
     case kParamMorphAmount:
       return "How much the note's envelope moves Morph. Negative moves it down.";
     case kParamGlideTime:
-      return "How long a gliding note takes to slide to its pitch. Notes glide when they touch and have Glide on.";
+      return t.voices == 0 ? "How long a note takes to slide from the one it touches or overlaps. Off: notes join without sliding."
+                           : "How long a gliding note takes to slide to its pitch. Notes glide when they touch and have Glide on.";
     case kParamAmpMode:
       return "Low-pass gate: each note dies away by itself, darkening like a struck sound. ADSR: notes sustain while held.";
     case kParamDecay:
@@ -224,7 +225,9 @@ std::string sound_help(const Track& t, const std::string& label_in, ParamId para
   if (label == "Load a kit") return "Loads a saved drum kit onto this track. Its notes stay.";
   if (label == "Save as a sound preset" || label == "Save the kit") return "Saves this track's sound to use on other tracks and songs.";
   if (label == "Polyphony")
-    return "How many notes can play at once. At 1, a new note cuts the last and can glide to it.";
+    return t.voices == 0 && t.instrument == InstrumentType::Macro
+               ? "One note at a time. Notes that touch or overlap join, and slide over the Glide time."
+               : "How many notes can play at once. At 1, a new note cuts the last and can glide to it.";
   if (label == "Polyphony per drum") return "How many hits of the same drum can ring at once.";
   if (label == "Output") return "Main: the engine's sound. Aux: its second sound, a variant. Mix: both together.";
   if (label == "Arpeggio") return "How fast a held chord's arpeggio steps, in note lengths.";

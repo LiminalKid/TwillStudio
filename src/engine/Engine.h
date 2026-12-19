@@ -185,6 +185,8 @@ class Engine {
   void schedule_track(int track, double t0, double t1, double tps);
   void start_note(int track, const Note& n, double tps);
   void start_voice(Voice& v, int track, const Note& n, int64_t gate, bool legato, int zone = -1);
+  // The clip whose note is being started (nullptr for a live one): its lanes set how the note starts.
+  const SnapClip* starting_clip_ = nullptr;
   bool start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone);
   // A multisample's note: a voice for each zone it plays (layers, a round robin's turn), the track's
   // polyphony counted in notes. True if it's a multisample track (whether or not anything played).

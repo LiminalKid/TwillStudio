@@ -3602,6 +3602,106 @@ void test_sampler_loop_crossfade() {
   CHECK(twill::load_project(bytes.data(), bytes.size(), back, err) && back.tracks[0].sampler.loop_xfade == 20);
 }
 
+// Lanes for a Sampler's Start, Fine tune and Transpose: each note starts with the lane's value where
+// the note is, exactly as if it had that value as a lock; a note's own lock wins.
+void test_sampler_start_lanes() {
+  auto s = std::make_shared<twill::SampleData>();
+  std::vector<float> d(48000);
+  for (int i = 0; i < 48000; ++i) d[size_t(i)] = 0.8f * (float(i) / 48000 - 0.5f);
+  s->set_from_float(d, 1);
+  struct Case { twill::ParamId id; float from, to; twill::SamplerMode mode; };
+  for (const Case& c : {Case{twill::kParamSampleStart, 0, 0.8f, twill::SamplerMode::Single},
+                        Case{twill::kParamFineTune, -1, 1, twill::SamplerMode::Single},
+                        Case{twill::kParamTranspose, 0, 12, twill::SamplerMode::Slice}})
+    for (int timing : {0, -20, 20})
+      for (int swing : {twill::kSwingStraight, 66}) {
+        SamplerFixture f(s);
+        twill::Track& t = f.p.tracks[0];
+        t.sampler.mode = c.mode;
+        t.sampler.root = 60;
+        t.sampler.slices = 4;
+        t.tone.attack = 0;
+        t.timing_ms = timing;
+        f.p.swing = swing;
+        f.p.clips[0].notes = {note_at(0, 60, Q / 2), note_at(Q / 4, 61, Q / 4), note_at(Q, 61, Q / 2), note_at(2 * Q, 62, Q / 2)};
+        const std::vector<float> plain = f.render(1.5f);
+        twill::Lane lane;
+        lane.param = c.id;
+        lane.set_point(0, c.from);
+        lane.set_point(4 * Q, c.to);
+        f.p.clips[0].lanes = {lane};
+        const std::vector<float> with_lane = f.render(1.5f);
+        CHECK(with_lane != plain);
+        f.p.clips[0].lanes.clear();
+        for (twill::Note& n : f.p.clips[0].notes) n.set_lock(c.id, lane.value_at(n.start));
+        CHECK_MSG(f.render(1.5f) == with_lane, "param %d, timing %d, swing %d", int(c.id), timing, swing);
+        for (twill::Note& n : f.p.clips[0].notes) n.set_lock(c.id, c.to);
+        const std::vector<float> locked = f.render(1.5f);
+        f.p.clips[0].lanes = {lane};
+        CHECK(f.render(1.5f) == locked);
+      }
+}
+
+// Modulators on a Sampler's Start and Fine tune: Start moves where each note starts (by velocity here,
+// the same as a lock there), inside the region and round a loop; Fine tune bends a sounding note.
+void test_sampler_start_and_tune_modulators() {
+  auto s = std::make_shared<twill::SampleData>();
+  std::vector<float> d(48000);
+  for (int i = 0; i < 48000; ++i) d[size_t(i)] = 0.8f * (float(i) / 48000 - 0.5f);
+  s->set_from_float(d, 1);
+  SamplerFixture f(s);
+  twill::Track& t = f.p.tracks[0];
+  t.tone.attack = 0;
+  t.sampler.loop_start = 0.25f, t.sampler.loop_end = 0.5f;
+  // 20 ms of a note with Start moved by `depth` of its velocity, or locked at `lock`.
+  auto play = [&](float depth, int velocity, twill::LoopMode loop = twill::LoopMode::Off, bool reverse = false, float lock = -1) {
+    t.sampler.loop = loop;
+    t.sampler.reverse = reverse;
+    t.mods[0] = twill::Modulator{};
+    t.mods[0].type = depth != 0 ? twill::ModType::Velocity : twill::ModType::Off;
+    t.mods[0].dest = twill::kParamSampleStart;
+    t.mods[0].depth = depth;
+    twill::Note n = note_at(0, 60, Q);
+    n.velocity = uint8_t(velocity);
+    if (lock >= 0) n.set_lock(twill::kParamSampleStart, lock);
+    f.p.clips[0].notes = {n};
+    return f.render(0.02f);
+  };
+  auto apart = [](const std::vector<float>& a, const std::vector<float>& b) {
+    float most = 0;
+    for (size_t i = 0; i < a.size(); ++i) most = std::max(most, std::fabs(a[i] - b[i]));
+    return most;
+  };
+  const auto off = twill::LoopMode::Off, forward = twill::LoopMode::Forward, ping = twill::LoopMode::PingPong;
+  CHECK(apart(play(0.5f, 127), play(0, 127)) > 0.1f);
+  CHECK(apart(play(0.5f, 127), play(0, 127, off, false, 0.5f)) < 1e-4f);
+  CHECK(apart(play(0.5f, 64), play(0, 64, off, false, 0.5f * 64 / 127)) < 1e-4f);  // softer: less far in
+  CHECK(apart(play(-0.5f, 127), play(0, 127)) < 1e-4f);                            // never before Start
+  CHECK(apart(play(0.5f, 127, off, true), play(0, 127, off, true)) > 0.1f);        // reversed: back from End
+  // Past the loop (a quarter to a half of the sample): 0.9 is 0.4 after going round.
+  CHECK(apart(play(0.9f, 127, forward), play(0.4f, 127, forward)) < 1e-4f);
+  // Ping-pong comes back down from its end: from 0.4, falling.
+  const std::vector<float> back = play(0.6f, 127, ping), there = play(0.4f, 127, ping);
+  CHECK(std::fabs(back[2 * 300] - there[2 * 300]) < 0.01f && back[2 * 900] < back[2 * 300] && there[2 * 900] > there[2 * 300]);
+  // Fine tune, at full depth from the key: a semitone up, while it sounds.
+  std::string err;
+  std::vector<uint8_t> w = sine_wav(48000, 2, 2.0f);
+  SamplerFixture g(twill::decode_sample(w.data(), w.size(), "s", err));
+  g.p.clips[0].notes = {note_at(0, 60, 4 * Q)};
+  g.p.clips[0].notes[0].velocity = 127;
+  const double plain = frequency(g.render(1.5f), 4000, 52000);
+  twill::Modulator& m = g.p.tracks[0].mods[1];
+  m.type = twill::ModType::Velocity;
+  m.dest = twill::kParamFineTune;
+  m.depth = 1;
+  const double up = frequency(g.render(1.5f), 4000, 52000);
+  CHECK_MSG(std::fabs(up / plain - std::exp2(1 / 12.0)) < 0.004, "%.1f Hz, then %.1f Hz", plain, up);
+  m.type = twill::ModType::Lfo;
+  m.shape = twill::LfoShape::Square;
+  m.rate = 0.25f;  // about 0.22 Hz: the first half of its cycle is the whole test
+  CHECK(std::fabs(frequency(g.render(1.5f), 4000, 52000) - up) < 2);
+}
+
 // The sample editor (Edit sample on a Sampler's Sound page): End moved with A held + Left (one
 // undo step), a loop turned on and found from the panel, then edited copies (normalized, cropped)
 // written as new files and put in the track, which undo takes back out.
@@ -3735,16 +3835,16 @@ void test_macro_steps_match_names() {
 // Glide time: a one-voice synth sliding up an octave gets there within a short glide time, and is
 // still well short of it a quarter of a second into a long one.
 void test_glide_time() {
-  auto crossings_after_glide = [](float glide) {
+  auto crossings_after_glide = [](float glide, int voices = 1, bool marked = true) {
     twill::Project p = make_project();
     twill::Track& t = p.tracks[0];
     t.instrument = twill::InstrumentType::Macro;
-    t.voices = 1;
+    t.voices = voices;
     t.macro.glide = glide;
     t.macro.timbre = 0, t.macro.harmonics = 0, t.macro.morph = 0;
     t.tone.amp_mode = 1, t.tone.attack = 0, t.tone.sustain = 1;
     twill::Note a = note_at(0, 48, Q), b = note_at(Q, 60, 4 * Q);
-    b.glide = true;
+    b.glide = marked;
     p.clips[0].notes = {a, b};
     const std::vector<float> out = render(p, 1.0f);
     const size_t from = size_t((60.0 / p.tempo + 0.25) * kRate), to = from + kRate / 10;
@@ -3752,12 +3852,44 @@ void test_glide_time() {
     for (size_t i = from; i < to; ++i) n += (out[2 * i] < 0) != (out[2 * i + 2] < 0);
     return n;
   };
-  const int quick = crossings_after_glide(0), slow = crossings_after_glide(1);
+  const int quick = crossings_after_glide(0.01f), slow = crossings_after_glide(1), off = crossings_after_glide(0);
   CHECK_MSG(quick > 1.4 * slow && slow > 0, "crossings: short glide %d, long %d", quick, slow);
   CHECK(std::fabs(twill::glide_seconds(0.5f) - 0.18f) < 1e-4f && twill::glide_seconds(0) < 0.011f && twill::glide_seconds(1) > 3);
   twill::Track t;
   t.instrument = twill::InstrumentType::Macro;
   CHECK(twill::format_track_param(t, twill::kParamGlideTime, 0.5f) == "180 ms");
+  CHECK(twill::format_track_param(t, twill::kParamGlideTime, 0) == "Off");
+  CHECK(std::abs(off - quick) <= 1);  // straight there
+  // Legato: every touching note slides, with no Glide of its own; Off, none does, even one with it.
+  CHECK(crossings_after_glide(1, 0, false) == slow && crossings_after_glide(1, 0, true) == slow);
+  CHECK(std::abs(crossings_after_glide(0, 0, false) - quick) <= 1 && std::abs(crossings_after_glide(0, 0, true) - quick) <= 1);
+  // One voice, not legato: a note without Glide is struck, at its pitch.
+  CHECK(std::abs(crossings_after_glide(1, 1, false) - quick) <= 1);
+}
+
+// Songs from before legato notes slid by themselves (track chunk before version 21): a legato track
+// with no gliding notes opens with Glide time Off, to sound as it did; the others keep theirs.
+void test_old_legato_songs_keep_their_sound() {
+  auto reopened = [](int voices, bool glides, float glide, int version) {
+    twill::Project p = make_project();
+    p.tracks[0].voices = voices;
+    p.tracks[0].macro.glide = glide;
+    p.clips[0].notes = {note_at(0, 48, Q), note_at(Q, 60, Q)};
+    p.clips[0].notes[1].glide = glides;
+    std::vector<uint8_t> bytes = twill::save_project(p);
+    for (size_t i = 0; i + 10 < bytes.size(); ++i)
+      if (std::memcmp(&bytes[i], "TRAK", 4) == 0) bytes[i + 8] = uint8_t(version);
+    twill::Project got;
+    std::string err;
+    CHECK(twill::load_project(bytes.data(), bytes.size(), got, err));
+    return got.tracks[0].macro.glide;
+  };
+  CHECK(reopened(0, false, 0.8f, 20) == 0);
+  CHECK(reopened(0, true, 0.8f, 20) == 0.8f);
+  CHECK(reopened(1, false, 0.8f, 20) == 0.8f);
+  CHECK(reopened(1, true, 0, 20) == 0.01f);  // 10 ms then, not Off
+  CHECK(reopened(0, false, 0.8f, 21) == 0.8f);
+  CHECK(reopened(0, false, 0, 21) == 0);
 }
 
 // The Sound page's explanations: every synth engine says what it is and what its three main
@@ -7190,12 +7322,15 @@ int main(int argc, char** argv) {
       {"ui_sample_editor", test_ui_sample_editor},
       {"loop_finder", test_loop_finder},
       {"glide_time", test_glide_time},
+      {"old_legato_songs_keep_their_sound", test_old_legato_songs_keep_their_sound},
       {"sound_help", test_sound_help},
       {"sound_help_fits", test_sound_help_fits},
       {"ui_arrange_make_unique", test_ui_arrange_make_unique},
       {"ui_arrange_unlink_keys", test_ui_arrange_unlink_keys},
       {"macro_steps_match_names", test_macro_steps_match_names},
       {"sampler_loop_crossfade", test_sampler_loop_crossfade},
+      {"sampler_start_lanes", test_sampler_start_lanes},
+      {"sampler_start_and_tune_modulators", test_sampler_start_and_tune_modulators},
       {"ui_kit_has_no_envelope", test_ui_kit_has_no_envelope},
 #if TWILL_PLUGINS
       {"plugin_track_plays", test_plugin_track_plays},

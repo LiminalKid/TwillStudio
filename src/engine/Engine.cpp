@@ -392,7 +392,20 @@ Engine::Voice* Engine::any_voice(bool synth) {
 
 bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone) {
   v.xfade = 0;  // set for a multisample zone below
-  const Settings s = locked(t, n);
+  // Start, Fine tune and Transpose are used here only, so lanes for them count where the note is in
+  // its clip (exact for the first note after Play, and for one played early or late); for a live
+  // note, where the song is.
+  LaneValue at_start[kMaxLanesPerClip];
+  const LaneValue* lanes = at_start;
+  int lane_count = 0;
+  if (starting_clip_) {
+    for (const Lane& l : starting_clip_->lanes)
+      if (lane_count < kMaxLanesPerClip) at_start[lane_count++] = LaneValue{l.param, l.value_at(n.start)};
+  } else if (v.track >= 0 && v.track < kMaxTracks) {
+    lanes = lane_values_[v.track];
+    lane_count = lane_counts_[v.track];
+  }
+  const Settings s = locked(t, n, lanes, lane_count);
   const SnapSampler& sm = s.sampler;
   v.pan = 0;
   v.send_add[0] = v.send_add[1] = v.send_add[2] = 0;
@@ -495,6 +508,28 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
   } else {
     v.pos = v.begin;
   }
+  // Modulators on Start move where the note starts, as they are now: at full depth by everything
+  // from Start to End (or the whole slice, drum or zone), kept inside it.
+  float moved = 0;
+  for (int m = 0; m < kModulators; ++m)
+    if (t.mods[m].type != ModType::Off && t.mods[m].dest == kParamSampleStart) moved += t.mods[m].depth * v.mod_out[m];
+  if (moved != 0) {
+    v.pos = std::max(double(v.begin), std::min(double(v.end - 1), v.pos + v.dir * double(moved) * (v.end - v.begin)));
+    // Past the loop's end: where it would be after going round.
+    const double len = v.loop_b - v.loop_a;
+    if (v.loop == LoopMode::Forward) {
+      if (v.dir > 0 && v.pos >= v.loop_b) v.pos = v.loop_a + std::fmod(v.pos - v.loop_a, len);
+      if (v.dir < 0 && v.pos < v.loop_a) v.pos = v.loop_b - 1 - std::fmod(v.loop_b - 1 - v.pos, len);
+    } else if (v.loop == LoopMode::PingPong) {
+      if (v.dir > 0 && v.pos >= v.loop_b) {
+        v.pos = std::max(double(v.loop_a), 2.0 * v.loop_b - v.pos);
+        v.dir = -1;
+      } else if (v.dir < 0 && v.pos < v.loop_a) {
+        v.pos = std::min(double(v.loop_b - 1), 2.0 * v.loop_a - v.pos);
+        v.dir = 1;
+      }
+    }
+  }
 
   // Choke: other notes on this track in the same group stop quickly.
   if (v.choke > 0)
@@ -550,8 +585,9 @@ void Engine::start_voice(Voice& v, int track, const Note& n, int64_t gate, bool 
   // Macro oscillator.
   const float note = float(n.pitch);
   if (legato) {
-    v.pitch_target = note;  // a gliding note slews from the current pitch; others go straight there
-    if (!n.glide) v.glide_note = note;
+    // A slurred note slides from the current pitch over the glide time (Off: goes straight there).
+    v.pitch_target = note;
+    if (t.macro.glide <= 0) v.glide_note = note;
     v.synth.legato_on();    // reopens the gate without a new edge if the last note just ended
     v.env.resume();
   } else {
@@ -756,6 +792,7 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
                                  [](const Note& n, double s) { return n.start < s; });
       // The song position of clip time 0 in this segment.
       const double origin = k == 0 ? a - la : a + (len - la);
+      starting_clip_ = pl.clip;
       for (; it != notes.end() && it->start < seg[1]; ++it) {
         if (swing <= kSwingStraight) {
           start_note(ti, *it, tps);
@@ -767,6 +804,7 @@ void Engine::schedule_track(int ti, double t0, double t1, double tps) {
         n.length = Tick(std::lround(swing_tick(at + it->length, swing, unit, bar) - swing_tick(at, swing, unit, bar)));
         start_note(ti, n, tps);
       }
+      starting_clip_ = nullptr;
     }
   }
 }
@@ -1002,6 +1040,8 @@ void Engine::render_voice(Voice& v, int n, bool grid_start, bool grid_end, Voice
     const float amount = mod.depth * v.mod_out[m];
     if (mod.dest == kParamPitch) {
       pitch_offset += amount * 24;
+    } else if (mod.dest == kParamFineTune && v.instrument == InstrumentType::Sampler) {
+      pitch_offset += amount;  // a semitone at full depth; Start is start_sampler's
     } else if (const ParamInfo* info = param_info(mod.dest)) {
       set_param(set, mod.dest, get_param(set, mod.dest) + amount * (info->max - info->min));
     }

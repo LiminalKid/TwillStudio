@@ -370,8 +370,15 @@ void PianoRollView::open_settings() {
                       [change_all](int step, bool coarse) {
                         change_all([&](Note& n) { n.probability = uint8_t(std::max(0, std::min(100, n.probability + step * (coarse ? 10 : 1)))); });
                       }});
-    fields.push_back({"Glide", [first] { const Note* n = first(); return std::string(n && n->glide ? "On" : "Off"); },
-                      [change_all](int, bool) { change_all([](Note& n) { n.glide = !n.glide; }); }});
+    // On a Legato track every touching note glides, whatever its own switch.
+    const bool legato = clip->track >= 0 && size_t(clip->track) < app.project().tracks.size() &&
+                        app.project().tracks[size_t(clip->track)].instrument == InstrumentType::Macro &&
+                        app.project().tracks[size_t(clip->track)].voices == 0;
+    if (legato)
+      fields.push_back({"Glide", [] { return std::string("Legato: all"); }, [](int, bool) {}});
+    else
+      fields.push_back({"Glide", [first] { const Note* n = first(); return std::string(n && n->glide ? "On" : "Off"); },
+                        [change_all](int, bool) { change_all([](Note& n) { n.glide = !n.glide; }); }});
     // Start and length: an eighth of the grid per step (off the grid), with R a whole grid step.
     const Tick s = snap(), clip_len = clip->length, fine = std::max<Tick>(1, s / 8);
     fields.push_back({"Start", [&app, first] { const Note* n = first(); return n ? format_position(app.project(), n->start) : std::string("-"); },
