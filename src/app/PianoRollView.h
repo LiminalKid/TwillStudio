@@ -62,6 +62,7 @@ class PianoRollView {
   Tick grid_ticks() const { return snap(); }
   Tick cursor() const { return cursor_; }
   const Note* note_under_cursor() const;
+  Tick snap() const;  // the grid step
   int cursor_pitch() const { return cursor_pitch_; }
   Rect ruler_rect() const { return layout().ruler; }
 
@@ -72,7 +73,6 @@ class PianoRollView {
     int row_h, cell_w;      // pixels; a cell is one grid step
   };
   Layout layout() const;
-  Tick snap() const;
   int tick_x(const Layout& l, Tick t) const;
   void rebuild_rows();
   int row_of(int pitch) const;  // -1 if the pitch has no row
@@ -112,6 +112,15 @@ class PianoRollView {
   std::vector<uint32_t> selection_;
   std::vector<int> rows_;  // pitches, top row first
   bool a_used_ = false, b_used_ = false, y_used_ = false;
+  // An analog stick push (velocity and timing), until the sticks are let go: its notes, and whether
+  // the cursor goes with its one note. The next push moves the same notes while the clip, cursor
+  // and selection are as the last push left them, so a note nudged off the cursor stays in reach.
+  bool nudging_ = false, nudge_follow_ = false, nudge_kept_ = false;
+  std::vector<uint32_t> nudge_ids_, nudge_sel_;
+  uint32_t nudge_clip_ = 0;
+  Tick nudge_cursor_ = 0;
+  int nudge_cursor_pitch_ = 0;
+  std::string nudge_text(Tick start) const;
   bool y_selected_all_ = false;  // Y + A selected everything: releasing Y leaves it so
   Tick y_anchor_tick_ = 0;
   int y_anchor_pitch_ = 60;

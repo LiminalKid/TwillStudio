@@ -16,6 +16,7 @@ class NullPlatform : public Platform {
   NullPlatform(int w = 1024, int h = 768, float scale = 2) : size_{w, h}, scale_(scale) {}
 
   void set_held(uint32_t buttons) { held_ = buttons; }
+  void set_sticks(float lx, float ly, float rx, float ry) { sticks_[0] = lx, sticks_[1] = ly, sticks_[2] = rx, sticks_[3] = ry; }
   // As on sndstation: Menu opens the quit menu, and sleep() counts the sleeps.
   bool menu_is_for_quitting = false;
   bool quits_on_select_start = false;
@@ -113,6 +114,7 @@ class NullPlatform : public Platform {
   void present(const uint32_t*, int, const std::vector<Rect>&) override {}
   void poll_input(InputState& out) override {
     out.held = held_;
+    for (int i = 0; i < 4; ++i) out.stick[i] = sticks_[i];
     out.pointer.swap(pointer);
     pointer.clear();
   }
@@ -205,6 +207,7 @@ class NullPlatform : public Platform {
   Size size_;
   float scale_;
   uint32_t held_ = 0;
+  float sticks_[4] = {0, 0, 0, 0};
   mutable uint64_t now_us_ = 1000000;
 };
 

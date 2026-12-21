@@ -1168,7 +1168,7 @@ when built with uncommitted changes), build date, audio and screen. `cmake/versi
 | A held + up/down | transpose the note (row or scale degree; with R: octave) |
 | B (tap) | delete the note under the cursor |
 | B held + d-pad | move the selected note(s) in time and pitch |
-| A or B held + L + left/right | fine: resize or move by an eighth of the grid step, off the grid (the cursor stays on it, and finds any note overlapping its cell) |
+| A or B held + L + left/right | fine: resize or move by an eighth of the grid step, off the grid (the cursor stays on it; a note off the grid belongs to the grid line nearest its start, and failing that the cursor finds a note overlapping its cell) |
 | X on a note: Start, Length | move or resize by an eighth of the grid (R: a whole step); "Snap to grid" puts the selected notes back on it, and the clip panel's "Snap all notes to grid" does the whole clip |
 | Select + Y / Select + R | copy the selected notes (or the one under the cursor) / paste them at the cursor, keeping pitches and spacing; also Copy and Cut in the note panel and "Paste at cursor" in the clip panel. In the arrangement: copy the selected clips (or the one under the cursor) / paste independent copies at the cursor, keeping their tracks and bars relative to the first copied clip, replacing clips in the way and leaving the pasted ones selected (copies of one linked clip stay linked to each other; tracks past the last are left out) |
 | Y held + d-pad | extend a selection rectangle; then A/B act on all selected notes |
@@ -1179,8 +1179,18 @@ when built with uncommitted changes), build date, audio and screen. `cmake/versi
 | Menu, or Select + X | the settings of what the screen shows: main menu (arrangement, mixer), clip (roll), track (sound view); the clip's and track's end with a "Main menu" row |
 | Start | play / stop (L or R + Start: play from the cursor) |
 
-Most handhelds also have analog sticks; they could add shortcuts (scrolling) but nothing requires
-them. On desktop, a mouse and keyboard work as in any piano
+Most handhelds also have analog sticks; they add shortcuts, but nothing requires them. *As built
+(2026-12-20, asked for by a player on itch):* in the roll, **up / down change the velocity** (the
+left stick by 8, the right by 1) and **left / right move the notes in time** (the left stick by the
+grid, the right by about 2 ms, whatever the grid, since 2 or 3 ms can matter), for the selection or
+the note under the cursor, as A and B are. While the clip, cursor and selection are as the last push
+left them, the next push moves the same notes, so a note nudged off the cursor's cell stays in reach
+(the cursor can't follow it off the grid). Each stick goes one way at a time, the way it was first
+pushed, until it's back in the middle, so a push for velocity doesn't also move the note. A push steps once, then repeats while held, from every 300 ms just past the dead zone (30%) to every
+40 ms all the way. The message line shows the velocity, or where the note is against the grid
+("12 ms late", "On the grid"). A push, until the sticks are let go, is one undo step. The cursor
+follows a lone note moved by whole steps. Read through SDL's game controller (not a bare
+joystick); the log says when a stick first moves. On desktop, a mouse and keyboard work as in any piano
 roll, and touch works on phones and tablets. **Live input:** with a USB MIDI keyboard connected, play
 and record into the clip, quantized or not.
 
@@ -1359,8 +1369,7 @@ just changes the value), B (or X, or the
 **Later**
 - Accent: favour notes on the beat (louder, and tighter in time) in Random and Humanize.
 - A shaped Ramp (a curve, not only a straight line).
-- On handhelds with analog sticks, live nudging of the chosen note's velocity or timing, as an
-  extra only: most of the handhelds Twill runs on have none.
+- (Done 2026-12-20 for the roll: analog stick nudging of velocity and timing; see the controls.)
 
 ### The pointer (2026-11-26)
 

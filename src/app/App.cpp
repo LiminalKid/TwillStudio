@@ -1813,7 +1813,8 @@ void App::handle_global() {
   const InputTracker& in = input_;
   // A held-button edit is over once neither A nor B is held, whether or not the view saw the
   // release (on its release frame, the view ends it itself, after acting on it).
-  if (!in.held(kA) && !in.held(kB) && !in.released(kA) && !in.released(kB)) history_.end_gesture();
+  // A stick held in the roll is a held edit too (PianoRollView::nudge).
+  if (!in.held(kA) && !in.held(kB) && !in.released(kA) && !in.released(kB) && !in.stick_held()) history_.end_gesture();
   if (in.held(kMenu) && in.pressed(kStart)) {
     quit_ = true;
     return;
@@ -1940,6 +1941,7 @@ void App::autosave(bool force) {
 bool App::frame(const InputState& state, Canvas& canvas) {
   const uint64_t now = p_.micros();
   input_.update(state.held, now);
+  input_.update_sticks(state.stick, now);
   if (state.quit_requested) quit_ = true;
   if (canvas.width() != size_.w || canvas.height() != size_.h) layout(canvas);
   check_outputs();

@@ -131,6 +131,8 @@ class Sdl2Platform : public Platform {
   void update_size();
   bool pad_map_from_frontend(const char* joystick_name);
   uint32_t read_pad() const;
+  void read_sticks(float* out);  // InputState::stick
+  bool stick_logged_ = false;
   // A mouse or a finger's event into pointer_, in display pixels (not on handhelds).
   void take_pointer(const SDL_Event& e);
   std::string resolve(const char* path) const { return path[0] == '/' ? path : data_dir_ + path; }

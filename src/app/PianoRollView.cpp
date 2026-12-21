@@ -141,14 +141,22 @@ int PianoRollView::shifted_pitch(int pitch, int rows, bool octave) const {
 const Note* PianoRollView::note_under_cursor() const {
   const Clip* clip = app_.open_clip();
   if (!clip) return nullptr;
-  // Any note overlapping the cursor's grid cell (notes nudged off the grid still count), preferring
-  // the one that starts latest within or before the cell.
-  const Tick cell_end = cursor_ + snap();
-  const Note* best = nullptr;
-  for (const Note& n : clip->notes)
-    if (n.pitch == cursor_pitch_ && n.start < cell_end && cursor_ < n.start + n.length)
-      if (!best || n.start > best->start) best = &n;
-  return best;
+  // A note nudged off the grid belongs to the grid line nearest its start (the one "12 ms late" is
+  // measured from), so the note the cursor is on is the one nearest it among those; failing that,
+  // any note overlapping the cursor's cell, the one starting latest (a long note held over it).
+  const Tick s = snap(), cell_end = cursor_ + s;
+  const Note* own = nullptr;
+  const Note* over = nullptr;
+  for (const Note& n : clip->notes) {
+    if (n.pitch != cursor_pitch_) continue;
+    if ((n.start + s / 2) / s * s == cursor_) {
+      const Tick d = n.start > cursor_ ? n.start - cursor_ : cursor_ - n.start;
+      if (!own || d < (own->start > cursor_ ? own->start - cursor_ : cursor_ - own->start)) own = &n;
+    } else if (n.start < cell_end && cursor_ < n.start + n.length) {
+      if (!over || n.start > over->start) over = &n;
+    }
+  }
+  return own ? own : over;
 }
 
 std::vector<uint32_t> PianoRollView::targets(bool selection_first) {
@@ -461,6 +469,17 @@ void PianoRollView::open_settings() {
     return;
   }
   open_clip_settings();
+}
+
+// Where a note starts, against the grid: "On the grid", "12 ms late", "8 ms early".
+std::string PianoRollView::nudge_text(Tick start) const {
+  const Tick s = snap();
+  const Tick off = start - (start + s / 2) / s * s;
+  const double ms = double(off) * 60000.0 / (double(app_.project().tempo) * double(kTicksPerQuarter));
+  const long r = std::lround(ms);
+  if (off == 0) return "On the grid";
+  if (r == 0) return off > 0 ? "Just late" : "Just early";
+  return std::to_string(r > 0 ? r : -r) + (r > 0 ? " ms late" : " ms early");
 }
 
 // --- Transform (Randomize, Ramp, Humanize) ------------------------------------------------------------------------------
@@ -936,6 +955,64 @@ void PianoRollView::handle_input() {
   const bool fine = in.held(kL) && (in.held(kA) || in.held(kB));
   const Tick f = std::max<Tick>(1, s / 8);
   bool moved = false;
+
+  // Analog sticks, where there are any: up / down change the velocity (the left stick by 8, the
+  // right by 1), left / right move the notes in time (the left stick by the grid, the right by about
+  // 2 ms). For the selection, or the note under the cursor, as A and B are, or the notes the last
+  // push moved if nothing has changed since; a push and everything until the sticks are let go is
+  // one undo step.
+  {
+    const double tick_ms = 60000.0 / (double(app_.project().tempo) * double(kTicksPerQuarter));
+    const Tick micro = std::max<Tick>(1, Tick(std::lround(2.0 / tick_ms)));
+    const int dv = in.stick_step(1) * 8 + in.stick_step(3);
+    const Tick dt = Tick(in.stick_step(0)) * s + Tick(in.stick_step(2)) * micro;
+    if (dv || dt) {
+      if (!nudging_) {
+        nudging_ = true;
+        const bool same = nudge_kept_ && nudge_clip_ == cid && nudge_cursor_ == cursor_ &&
+                          nudge_cursor_pitch_ == cursor_pitch_ && nudge_sel_ == selection_;
+        if (same) {
+          std::vector<uint32_t> ids;
+          for (uint32_t id : nudge_ids_)
+            if (clip->find(id)) ids.push_back(id);
+          nudge_ids_ = std::move(ids);
+        }
+        if (!same || nudge_ids_.empty()) {
+          nudge_ids_ = targets();
+          const Note* under = note_under_cursor();
+          nudge_follow_ = nudge_ids_.size() == 1 && under && under->id == nudge_ids_[0];
+        }
+        h.begin_gesture();
+      }
+      std::string msg;
+      Tick moved_by = 0;
+      for (uint32_t id : nudge_ids_) {
+        const Note* cur = clip->find(id);
+        if (!cur) continue;
+        Note n = *cur;
+        if (dv) n.velocity = uint8_t(std::max(1, std::min(127, int(n.velocity) + dv)));
+        if (dt) {
+          const Tick to = std::max<Tick>(0, std::min(clip->length - n.length, n.start + dt));
+          if (msg.empty()) moved_by = to - n.start;
+          n.start = to;
+        }
+        if (msg.empty()) msg = dv ? "Velocity " + std::to_string(n.velocity) : nudge_text(n.start);
+        h.change_note(cid, n);
+        clip = app_.open_clip();
+      }
+      // The cursor keeps up with a note it's on when it moves by whole steps.
+      if (nudge_follow_ && moved_by && moved_by % s == 0) cursor_ = std::max<Tick>(0, cursor_ + moved_by);
+      nudge_kept_ = !nudge_ids_.empty();
+      nudge_clip_ = cid;
+      nudge_cursor_ = cursor_;
+      nudge_cursor_pitch_ = cursor_pitch_;
+      nudge_sel_ = selection_;
+      if (msg.empty()) msg = "Select notes, or put the cursor on one";
+      app_.message(msg);
+      moved = true;
+    }
+    if (!in.stick_held()) nudging_ = false;
+  }
 
   // A: add or select; held: resize (left/right) or transpose (up/down). With Y held: select every
   // note in the clip.

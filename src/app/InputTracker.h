@@ -18,6 +18,12 @@ class InputTracker {
   // Pressed this frame, or auto-repeating while held (for the d-pad).
   bool pressed_or_repeat(uint32_t b) const { return ((pressed_ | repeat_) & b) != 0; }
   uint32_t held_mask() const { return held_; }
+  // Analog sticks (InputState::stick): a step of -1 or +1 on an axis when it's pushed, then again
+  // and again while it's held, faster the further it's pushed; 0 otherwise. Each stick moves one
+  // way at a time: up / down or left / right, whichever it was pushed first.
+  void update_sticks(const float* stick, uint64_t now_us);
+  int stick_step(int axis) const { return stick_step_[axis]; }
+  bool stick_held() const { return stick_dir_[0] || stick_dir_[1] || stick_dir_[2] || stick_dir_[3]; }
   uint32_t raw() const { return raw_; }  // every button down, chords and all
   // Every button down now did its job elsewhere (a plugin's screen had them): none is pressed this
   // frame, and letting one go is no release. Select and Menu stay held, as chords have them.
@@ -47,6 +53,9 @@ class InputTracker {
   uint32_t held_ = 0, pressed_ = 0, released_ = 0, repeat_ = 0;
   uint32_t raw_ = 0, chorded_ = 0;
   uint64_t next_repeat_[kNumButtons] = {};
+  int stick_dir_[4] = {}, stick_step_[4] = {};
+  uint64_t stick_next_[4] = {};
+  int stick_axis_[2] = {-1, -1};  // per stick: -1 centred, 0 left / right, 1 up / down
 };
 
 }  // namespace twill

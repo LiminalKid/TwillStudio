@@ -2773,6 +2773,123 @@ void test_ui_randomize() {
   CHECK(ui.app.history().can_undo() == could_undo);
 }
 
+// Analog sticks in the roll: up / down change the velocity (left stick by 8, right by 1), left /
+// right move the note in time (left by the grid, right by an eighth of it); a push held is one undo step.
+void test_ui_stick_nudge() {
+  UiDriver ui;
+  ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
+  ui.tap(twill::kRight);
+  if (!ui.app.roll().note_under_cursor()) ui.tap(twill::kA);
+  const twill::Note* n0 = ui.app.roll().note_under_cursor();
+  CHECK(n0 != nullptr);
+  if (!n0) return;
+  const twill::Note orig = *n0;
+  const uint32_t id = orig.id;
+  auto note = [&]() { return *ui.clip().find(id); };
+  if (!ui.app.roll().selection().empty()) ui.tap(twill::kY);  // just the cursor, no selection
+  CHECK(ui.app.roll().selection().empty());
+  auto push = [&](float lx, float ly, float rx, float ry, int frames) {
+    ui.platform.set_sticks(lx, ly, rx, ry);
+    for (int i = 0; i < frames; ++i) ui.step(0);
+    ui.platform.set_sticks(0, 0, 0, 0);
+    ui.step(0);
+  };
+  const int v = orig.velocity;
+  push(0, 0.5f, 0, 0, 1);  // left stick up: +8
+  CHECK_MSG(note().velocity == std::min(127, v + 8), "%d", note().velocity);
+  push(0, 0, 0, -0.5f, 1);  // right stick down: -1
+  CHECK(note().velocity == std::min(127, v + 8) - 1);
+  CHECK(ui.app.message_text().rfind("Velocity ", 0) == 0);
+  const twill::Tick s = ui.app.roll().snap(), start = note().start;
+  (void)s;
+  push(0, 0, 0.5f, 0, 1);  // right stick right: about 2 ms later
+  const twill::Tick micro = note().start - start;
+  CHECK_MSG(micro >= 1 && micro <= 8, "%d", int(micro));
+  CHECK_MSG(ui.app.message_text() == "2 ms late", "%s", ui.app.message_text().c_str());
+  push(0, 0, -0.5f, 0, 1);
+  CHECK(note().start == start);
+  CHECK(ui.app.message_text() == "On the grid");
+  // A stick goes one way at a time: mostly right and a little up moves the note, not its velocity.
+  const uint8_t vel = note().velocity;
+  push(0, 0, 0.6f, 0.4f, 1);
+  CHECK(note().start == start + micro);
+  CHECK(note().velocity == vel);
+  push(0, 0, -0.6f, 0.4f, 1);
+  CHECK(note().start == start);
+  // Held all the way: it repeats; one undo takes the whole push back.
+  const uint8_t before = note().velocity;
+  push(0, -1, 0, 0, 30);
+  CHECK_MSG(note().velocity + 24 <= before || note().velocity == 1, "%d -> %d", before, note().velocity);
+  ui.app.history().undo();
+  CHECK(note().velocity == before);
+  // Nudged clean off the cursor's cell, the note still follows the right stick while the cursor
+  // and selection stay put.
+  const int away = int(note().length / micro) + 2;
+  for (int i = 0; i < away; ++i) push(0, 0, 0.5f, 0, 1);
+  const twill::Note* under = ui.app.roll().note_under_cursor();
+  CHECK(!under || under->id != id);
+  const twill::Tick far = note().start;
+  CHECK(far == start + micro * away);
+  push(0, 0, 0.5f, 0, 1);
+  CHECK_MSG(note().start == far + micro, "%d %d", int(note().start), int(far));
+  push(0, 0, -0.5f, 0, 1);
+  CHECK(note().start == far);
+  // Once the cursor moves, the stick is for whatever is there now.
+  ui.tap(twill::kDown);
+  push(0, 0, 0.5f, 0, 1);
+  CHECK(note().start == far);
+  ui.tap(twill::kUp);
+  for (int i = 0; i < away; ++i) push(0, 0, -0.5f, 0, 1);  // nothing under the cursor: no change
+  CHECK(note().start == far);
+}
+
+// Two notes on a row, the second nudged early into the first one's cell: each cell still means its
+// own note, for the sticks and for Y.
+void test_ui_cursor_note_nearest_grid_line() {
+  UiDriver ui;
+  ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
+  ui.tap(twill::kRight);
+  for (int i = 0; i < 3 && ui.app.roll().note_under_cursor(); ++i) ui.tap(twill::kDown);  // an empty row
+  CHECK(ui.app.roll().note_under_cursor() == nullptr);
+  ui.tap(twill::kRight);
+  if (ui.app.roll().note_under_cursor()) ui.tap(twill::kDown);
+  ui.tap(twill::kLeft);
+  if (ui.app.roll().note_under_cursor()) return;  // no clean pair of cells; nothing to test
+  ui.tap(twill::kA);                   // a note in this cell
+  const twill::Note* a = ui.app.roll().note_under_cursor();
+  CHECK(a != nullptr);
+  if (!a) return;
+  const uint32_t first = a->id;
+  ui.tap(twill::kRight);
+  ui.tap(twill::kA);                   // and one in the next
+  const twill::Note* b = ui.app.roll().note_under_cursor();
+  CHECK(b && b->id != first);
+  if (!b) return;
+  const uint32_t second = b->id;
+  // A new note is selected; Y on it takes it out again, for the cursor alone.
+  if (ui.app.roll().selection().size() == 1 && ui.app.roll().selection()[0] == second) ui.tap(twill::kY);
+  CHECK_MSG(ui.app.roll().selection().empty(), "%d selected", int(ui.app.roll().selection().size()));
+  auto push = [&](float rx) {
+    ui.platform.set_sticks(0, 0, rx, 0);
+    ui.step(0);
+    ui.platform.set_sticks(0, 0, 0, 0);
+    ui.step(0);
+  };
+  push(-0.5f);  // the second note a little early: it now starts in the first cell
+  const twill::Tick s = ui.app.roll().snap();
+  CHECK(ui.clip().find(second)->start < ui.app.roll().cursor());
+  CHECK(ui.clip().find(second)->start > ui.app.roll().cursor() - s);
+  CHECK(ui.app.roll().note_under_cursor()->id == second);  // still its own cell's note
+  ui.tap(twill::kLeft);
+  CHECK(ui.app.roll().note_under_cursor()->id == first);
+  const twill::Tick a0 = ui.clip().find(first)->start, b0 = ui.clip().find(second)->start;
+  push(0.5f);   // the right stick moves the first note, not the second
+  CHECK(ui.clip().find(first)->start > a0);
+  CHECK(ui.clip().find(second)->start == b0);
+  ui.tap(twill::kY);  // and Y selects just the first
+  CHECK(ui.app.roll().selection().size() == 1 && ui.app.roll().selection()[0] == first);
+}
+
 // With notes selected, X and copy are for the selection even with the cursor on a note outside it
 // (just taken out of it with Y): the panel says so.
 void test_ui_note_panel_follows_selection() {
@@ -7524,6 +7641,8 @@ int main(int argc, char** argv) {
       {"vary_notes", test_vary_notes},
       {"ui_randomize", test_ui_randomize},
       {"ui_note_panel_follows_selection", test_ui_note_panel_follows_selection},
+      {"ui_stick_nudge", test_ui_stick_nudge},
+      {"ui_cursor_note_nearest_grid_line", test_ui_cursor_note_nearest_grid_line},
       {"ui_sound_output", test_ui_sound_output},
       {"fit_text", test_fit_text},
       {"ui_pick_multisample", test_ui_pick_multisample},

@@ -439,6 +439,24 @@ uint32_t Sdl2Platform::read_pad() const {
   return b;
 }
 
+void Sdl2Platform::read_sticks(float* out) {
+  for (int i = 0; i < 4; ++i) out[i] = 0;
+  if (!controller_) return;
+  static const SDL_GameControllerAxis axes[4] = {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
+                                                 SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY};
+  const float dead = 0.3f;  // sticks on handhelds rest a little off centre
+  for (int i = 0; i < 4; ++i) {
+    float v = float(SDL_GameControllerGetAxis(controller_, axes[i])) / 32767.0f;
+    if (i % 2) v = -v;  // up is positive
+    const float a = std::fabs(v);
+    out[i] = a <= dead ? 0.0f : std::copysign(std::min(1.0f, (a - dead) / (1 - dead)), v);
+    if (out[i] != 0 && !stick_logged_) {
+      stick_logged_ = true;
+      log("analog stick moved (axis %d)", i);
+    }
+  }
+}
+
 void Sdl2Platform::poll_input(InputState& out) {
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
@@ -479,6 +497,7 @@ void Sdl2Platform::poll_input(InputState& out) {
   }
   follow_page_size();
   out.held = read_buttons();
+  read_sticks(out.stick);
   out.quit_requested = quit_;
   out.pointer.swap(pointer_);
   pointer_.clear();

@@ -53,6 +53,9 @@ struct PointerEvent {
 struct InputState {
   uint32_t held = 0;          // Button bits currently down
   bool quit_requested = false;  // window closed, OS asked us to quit
+  // Analog sticks, where there are any: left x, left y, right x, right y, each -1 to 1 (y: up is
+  // positive), 0 inside the dead zone and rising from there.
+  float stick[4] = {0, 0, 0, 0};
   std::vector<PointerEvent> pointer;  // in the order they happened
 };
 
