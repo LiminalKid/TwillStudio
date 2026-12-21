@@ -87,6 +87,25 @@ class Platform {
   virtual AudioInfo audio_info() const = 0;
   virtual void audio_close() = 0;
 
+  // Where the sound goes, on a handheld (design §6, "Sound output"): the outputs it can play
+  // through, for Settings → Sound output. Empty where the system chooses for itself (a desktop,
+  // the browser, sndstation): then there's no row. The list is looked at again only after
+  // audio_outputs_changed() says so, which is cheap enough to ask every frame.
+  struct AudioOutput {
+    std::string id;     // for set_audio_output
+    std::string label;  // as the system names it: "USB-C to 3.5mm Headphone Jack Adapter"
+    bool usb = false;
+    bool built_in = false;  // the handheld's own (speaker and headphone jack)
+    bool operator==(const AudioOutput& o) const {
+      return id == o.id && label == o.label && usb == o.usb && built_in == o.built_in;
+    }
+  };
+  virtual std::vector<AudioOutput> audio_outputs() { return {}; }
+  virtual bool audio_outputs_changed() { return false; }
+  // The output the next audio_open plays through ("": the system's default). If it won't open,
+  // audio_open uses the default.
+  virtual void set_audio_output(const std::string& id) { (void)id; }
+
   // Recording (design §6, "Recording samples"): the system's inputs (a built-in mic, USB mics and
   // interfaces), by name; none where the platform can't record (the browser). capture_open opens
   // one (empty: the system's default) and starts it; what it hears gathers until capture_read takes

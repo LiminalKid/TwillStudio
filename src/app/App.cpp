@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 
 #include "app/ArrangementView.h"
@@ -70,6 +71,7 @@ bool App::start() {
   sync_engine();
 
   midi_sender_ = std::make_unique<MidiSender>(*engine_, p_.midi());
+  outputs_ = p_.audio_outputs();
   const bool ok = open_audio();
   if (p_.real_time() && p_.midi()) midi_sender_->start_thread();
   saved_revision_ = history_.revision();
@@ -77,6 +79,12 @@ bool App::start() {
 }
 
 bool App::open_audio() {
+  // Through the output chosen (or, Automatic, a USB one if any): the platform falls back to the
+  // system's default if it won't open.
+  const Platform::AudioOutput* out = output_for(output_choice());
+  output_id_ = out ? out->id : std::string();
+  p_.set_audio_output(output_id_);
+  if (out) p_.log("sound output: %s%s", out->label.c_str(), output_choice().empty() ? " (Automatic)" : "");
   // Low asks for 256 frames, which a handheld's platform raises to its 512 minimum.
   // Where the device runs at another rate (sndstation hands over the device's own), the engine's
   // 48 kHz is converted on the way out, so the music keeps its pitch. The rate is looked at each
@@ -807,6 +815,87 @@ void App::add_battery_field(std::vector<InspectorField>& fields) {
                     [this](int, bool) { set_battery_shown(!battery_shown_); }});
 }
 
+// Sound output. Automatic: a USB output whenever one is plugged in (the most recently listed, if
+// several), else the handheld's own. A chosen output that's missing plays through what Automatic
+// would, and comes back when it's plugged in again.
+const Platform::AudioOutput* App::output_for(const std::string& choice) const {
+  const Platform::AudioOutput* built_in = nullptr;
+  const Platform::AudioOutput* usb = nullptr;
+  for (const auto& o : outputs_) {
+    if (choice == "built-in" && o.built_in) return &o;
+    if (!choice.empty() && choice != "built-in" && o.label == choice) return &o;
+    if (o.built_in && !built_in) built_in = &o;
+    if (o.usb) usb = &o;
+  }
+  return usb ? usb : built_in;
+}
+
+void App::check_outputs() {
+  if (!p_.audio_outputs_changed()) return;
+  outputs_ = p_.audio_outputs();
+  const Platform::AudioOutput* out = output_for(output_choice());
+  const std::string id = out ? out->id : std::string();
+  if (id == output_id_) return;
+  p_.audio_close();
+  if (open_audio() && out) message("Sound: " + out->label, 3);
+}
+
+void App::use_output(const std::string& choice) {
+  set_setting("out.device", choice);
+  const Platform::AudioOutput* out = output_for(choice);
+  if ((out ? out->id : std::string()) == output_id_) return;
+  p_.audio_close();
+  open_audio();
+}
+
+namespace {
+// An output's name, short enough for the panel: without PipeWire's "Analog Stereo".
+std::string short_output_name(std::string s) {
+  for (const char* tail : {" Analog Stereo", " Digital Stereo"}) {
+    const size_t n = std::strlen(tail);
+    if (s.size() > n && s.compare(s.size() - n, n, tail) == 0) s.resize(s.size() - n);
+  }
+  if (s.size() > 22) s = s.substr(0, 20) + "...";
+  return s;
+}
+}  // namespace
+
+void App::add_sound_output_field(std::vector<InspectorField>& fields) {
+  if (outputs_.empty()) return;
+  // The choices: Automatic, the handheld's own, then the others by name (and a chosen one that's
+  // unplugged just now, so it can still be chosen away from).
+  auto choices = [this] {
+    std::vector<std::string> c{std::string()};
+    bool built_in = false;
+    for (const auto& o : outputs_) built_in = built_in || o.built_in;
+    if (built_in) c.push_back("built-in");
+    for (const auto& o : outputs_)
+      if (!o.built_in && std::find(c.begin(), c.end(), o.label) == c.end()) c.push_back(o.label);
+    const std::string now = output_choice();
+    if (std::find(c.begin(), c.end(), now) == c.end()) c.push_back(now);
+    return c;
+  };
+  // No help line: the main menu has none (a band for one row would sit blank on the others), and
+  // the value says what Auto is playing through.
+  InspectorField f{"Sound output",
+                   [this] {
+                     const std::string choice = output_choice();
+                     const Platform::AudioOutput* out = output_for(choice);
+                     const std::string playing = !out ? "Default" : out->built_in ? "Built-in" : short_output_name(out->label);
+                     if (choice.empty()) return "Auto: " + playing;
+                     if (choice == "built-in") return std::string("Built-in");
+                     if (!out || out->label != choice) return short_output_name(choice) + " (unplugged)";
+                     return playing;
+                   },
+                   [this, choices](int step, bool) {
+                     const std::vector<std::string> c = choices();
+                     const auto it = std::find(c.begin(), c.end(), output_choice());
+                     const int n = int(c.size()), i = it == c.end() ? 0 : int(it - c.begin());
+                     use_output(c[size_t((i + step + n) % n)]);
+                   }};
+  fields.push_back(std::move(f));
+}
+
 void App::add_midi_fields(std::vector<InspectorField>& fields) {
   // While on and playing, notes from a MIDI keyboard are recorded into the open clip ("Rec" on top).
   fields.push_back({"Record from MIDI", [this] { return std::string(recording_ ? "On" : "Off"); },
@@ -1458,7 +1547,7 @@ void App::load_settings() {
     if (line == "audio=low") audio_pref_ = 0;
     if (line.rfind("boost=", 0) == 0) boost_db_ = std::max(0, std::min(12, std::atoi(line.c_str() + 6) / 3 * 3));
     const size_t eq = line.find('=');
-    if ((line.rfind("rec.", 0) == 0 || line.rfind("browse.", 0) == 0) && eq != std::string::npos) settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
+    if ((line.rfind("rec.", 0) == 0 || line.rfind("browse.", 0) == 0 || line.rfind("out.", 0) == 0) && eq != std::string::npos) settings_more_[line.substr(0, eq)] = line.substr(eq + 1);
     at = end + 1;
   }
 }
@@ -1633,6 +1722,8 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   inspector_note_ = std::move(note);
   inspector_fields_ = std::move(fields);
   inspector_y_ = nullptr;
+  inspector_trial_ = InspectorTrial();
+  inspector_a_armed_ = false;
   inspector_live_ = false;
   inspector_sel_ = 0;
   inspector_scroll_ = 0;
@@ -1650,6 +1741,12 @@ void App::select_inspector_row(int row) {
 void App::close_inspector() {
   menu_panel_ = false;
   if (inspector_fields_.empty()) return;
+  // A trial panel closed without keeping: put things back.
+  if (inspector_trial_.cancel) {
+    auto cancel = std::move(inspector_trial_.cancel);
+    inspector_trial_ = InspectorTrial();
+    cancel();
+  }
   inspector_fields_.clear();
   input_.consume_held();
   invalidate_all();
@@ -1664,6 +1761,24 @@ void App::handle_inspector() {
   if (in.pressed(kY) && inspector_y_) {
     auto y = inspector_y_;
     y();
+  }
+  if (inspector_trial_.keep) {
+    if (in.pressed(kY) && inspector_trial_.reroll) {
+      auto reroll = inspector_trial_.reroll;
+      reroll();
+      invalidate_all();
+    }
+    // A keeps when let go, unless something else was pressed while it was down (A held with
+    // Left / Right is a habit from the roll: that changes the value and keeps nothing).
+    if (in.pressed(kA)) inspector_a_armed_ = true;
+    else if (in.held(kA) && in.pressed(~uint32_t(kA))) inspector_a_armed_ = false;
+    if (in.released(kA) && inspector_a_armed_) {
+      auto keep = std::move(inspector_trial_.keep);
+      inspector_trial_ = InspectorTrial();
+      keep();
+      close_inspector();
+      return;
+    }
   }
   const int dir = in.pressed_or_repeat(kUp) ? -1 : in.pressed_or_repeat(kDown) ? 1 : 0;
   if (dir) step_inspector(dir);
@@ -1827,6 +1942,7 @@ bool App::frame(const InputState& state, Canvas& canvas) {
   input_.update(state.held, now);
   if (state.quit_requested) quit_ = true;
   if (canvas.width() != size_.w || canvas.height() != size_.h) layout(canvas);
+  check_outputs();
   // Twice a second: the audio load's peak into the last 3 s, and a live panel redrawn to show it.
   if (now - live_redraw_us_ >= 500000) {
     live_redraw_us_ = now;
@@ -2322,9 +2438,16 @@ void App::draw_hint_bar(Canvas& c) {
     for (const InspectorField& field : inspector_fields_) adjusts |= bool(field.adjust), presses |= bool(field.press);
     hints = {{"Up/Down", adjusts || presses ? "choose" : "scroll"}};
     if (adjusts) hints.push_back({"Left/Right", "change"});
-    if (presses) hints.push_back({"A", "do"});
-    if (adjusts) hints.push_back({"R+", "bigger steps"});
-    hints.push_back({"X/B", "close"});
+    if (inspector_trial_.keep) {  // tried out live: A keeps, B puts it back
+      hints.push_back({"A", "keep"});
+      if (inspector_trial_.reroll) hints.push_back({"Y", "roll again"});
+      hints.push_back({"B", "cancel"});
+      if (adjusts) hints.push_back({"R+", "bigger steps"});
+    } else {
+      if (presses) hints.push_back({"A", "do"});
+      if (adjusts) hints.push_back({"R+", "bigger steps"});
+      hints.push_back({"X/B", "close"});
+    }
   } else {
     hints = view_ == View::Arrangement ? arrangement_->hints()
             : view_ == View::PianoRoll ? roll_->hints()

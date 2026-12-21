@@ -474,6 +474,7 @@ void ArrangementView::open_main_menu() {
                     [&app](int, bool) { app.set_auto_names(!app.auto_names()); }});
   app.add_output_boost_field(fields);
   app.add_battery_field(fields);
+  app.add_sound_output_field(fields);
   if (!app.platform().system_sets_audio_buffer())
     fields.push_back({"Audio buffer", [&app] { return app.audio_buffer_text(); },
                       [&app](int, bool) { app.set_safe_audio(!app.safe_audio()); }});

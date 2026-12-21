@@ -41,6 +41,8 @@ class NullPlatform : public Platform {
   const char* name() const override { return "null"; }
   bool audio_open(int, int block, AudioCallback cb, void* user) override {
     opened_block = block;
+    ++audio_opens;
+    output_opened = output_asked;
     audio_cb = cb;
     audio_user = user;
     return !audio_fails;
@@ -50,6 +52,20 @@ class NullPlatform : public Platform {
   int audio_rate = 48000;  // the rate the "device" runs at
   bool audio_fails = false;  // no output device, for tests
   int opened_block = 0;  // the block size last asked for
+  int audio_opens = 0;   // how often audio_open was called
+
+  // Sound outputs, for tests: what's "plugged in", whether that changed, and what the last
+  // audio_open played through ("" for the default).
+  std::vector<AudioOutput> outputs;
+  bool outputs_changed = false;
+  std::string output_asked, output_opened = "(closed)";
+  std::vector<AudioOutput> audio_outputs() override { return outputs; }
+  bool audio_outputs_changed() override {
+    const bool was = outputs_changed;
+    outputs_changed = false;
+    return was;
+  }
+  void set_audio_output(const std::string& id) override { output_asked = id; }
 
   // Recording, for tests: the inputs listed, and what the open one "hears" (interleaved, at
   // capture_info's rate and channels), handed over at the next capture_read.

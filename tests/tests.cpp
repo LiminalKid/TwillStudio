@@ -45,6 +45,7 @@
 #include "model/Multisample.h"
 #include "engine/Sample.h"
 #include "model/Edit.h"
+#include "model/Vary.h"
 #include "model/ProjectFile.h"
 #include "platform/null/NullPlatform.h"
 
@@ -2514,6 +2515,287 @@ struct UiDriver {
   }
 };
 
+// Randomize, Ramp and Humanize's rules (design §7).
+void test_vary_notes() {
+  using namespace twill;
+  std::vector<Note> notes;
+  for (int i = 0; i < 16; ++i) {
+    Note n;
+    n.id = uint32_t(i + 1);
+    n.start = Tick(i) * (kTicksPerQuarter / 2);  // eighths over two bars
+    n.velocity = 100;
+    notes.push_back(n);
+  }
+  Note chord = notes[3];  // a second note starting with the fourth
+  chord.id = 99;
+  chord.pitch = 64;
+  notes.push_back(chord);
+  VaryContext ctx;
+  ctx.clip_length = 8 * kTicksPerQuarter;
+  // Random velocity: within the amount, ids and order kept, the same seed the same result.
+  VaryParams p;
+  p.amount = 10;
+  const std::vector<Note> a = vary_notes(notes, p, ctx), b = vary_notes(notes, p, ctx);
+  CHECK(a.size() == notes.size());
+  bool moved = false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    CHECK(a[i].id == notes[i].id && a[i].start == notes[i].start);
+    CHECK(a[i].velocity >= 90 && a[i].velocity <= 110);
+    CHECK(a[i].velocity == b[i].velocity);
+    moved |= a[i].velocity != 100;
+  }
+  CHECK(moved);
+  p.seed = 2;
+  const std::vector<Note> c = vary_notes(notes, p, ctx);
+  bool differ = false;
+  for (size_t i = 0; i < c.size(); ++i) differ |= c[i].velocity != a[i].velocity;
+  CHECK(differ);
+  // Random timing: plain jitter within +/-amount ms; a chord moves together.
+  p.target = VaryTarget::Timing;
+  p.amount = 20;
+  const Tick most = ms_to_ticks(20, ctx.tempo);
+  const std::vector<Note> t = vary_notes(notes, p, ctx);
+  for (size_t i = 0; i < t.size(); ++i) CHECK(std::abs(t[i].start - notes[i].start) <= most || t[i].start == 0);
+  CHECK(t[3].start == t[16].start);
+  // Ramp: by time, from the first moment to the last; the chord gets the same value.
+  p = VaryParams();
+  p.mode = VaryMode::Ramp;
+  p.from = 20;
+  p.to = 120;
+  const std::vector<Note> r = vary_notes(notes, p, ctx);
+  CHECK(r[0].velocity == 20 && r[15].velocity == 120);
+  CHECK(r[3].velocity == r[16].velocity);
+  CHECK_MSG(r[7].velocity == 67, "%d", r[7].velocity);  // 7/15 of the way: 20 + 100 * 7/15 = 66.7
+  // Probability and a locked setting, kept within their ranges; a note with no room for the lock
+  // is left alone.
+  p.target = VaryTarget::Probability;
+  p.from = 0;
+  p.to = 150;
+  CHECK(vary_notes(notes, p, ctx)[15].probability == 100);
+  std::vector<Note> locked = notes;
+  for (ParamId id : {ParamId(0), ParamId(1), ParamId(2), ParamId(3)}) CHECK(locked[0].set_lock(id, 0.5f));
+  p.target = VaryTarget::Lock;
+  p.lock = ParamId(10);
+  p.from = 0.2f;
+  p.to = 0.8f;
+  int full = 0;
+  const std::vector<Note> l = vary_notes(locked, p, ctx, &full);
+  CHECK(full == 1);
+  CHECK(l[0] == locked[0]);
+  CHECK(l[15].lock(ParamId(10)) != nullptr);
+  // Humanize: notes on the bar line stay on it; the rest drift no more than the amount, and the
+  // drift follows on from note to note (neighbours are close).
+  p = VaryParams();
+  p.mode = VaryMode::Humanize;
+  p.drift_ms = 20;
+  p.velocity_amount = 0;
+  const std::vector<Note> h = vary_notes(notes, p, ctx);
+  const Tick bar = ctx.bar;
+  bool drifted = false;
+  for (size_t i = 0; i < h.size(); ++i) {
+    if (notes[i].start % bar == 0) CHECK(h[i].start == notes[i].start);
+    CHECK(std::abs(h[i].start - notes[i].start) <= ms_to_ticks(20, ctx.tempo));
+    CHECK(h[i].velocity == notes[i].velocity);
+    drifted |= h[i].start != notes[i].start;
+  }
+  CHECK(drifted);
+  CHECK(h[3].start == h[16].start);
+  // With Each beat, every beat lands too.
+  p.anchor = VaryAnchor::Beat;
+  const std::vector<Note> hb = vary_notes(notes, p, ctx);
+  for (size_t i = 0; i < hb.size(); ++i)
+    if (notes[i].start % ctx.beat == 0) CHECK(hb[i].start == notes[i].start);
+  // Never before the clip's start, nor past its end.
+  p.anchor = VaryAnchor::None;
+  p.drift_ms = 50;
+  for (uint32_t seed = 1; seed < 40; ++seed) {
+    p.seed = seed;
+    for (const Note& n : vary_notes(notes, p, ctx)) CHECK(n.start >= 0 && n.start + n.length <= ctx.clip_length);
+  }
+  // Steps of a scale: a note outside it counts the scale's next note as the first step.
+  CHECK(scale_step(60, 1, 0, ScaleType::Major) == 62 && scale_step(60, -1, 0, ScaleType::Major) == 59);
+  CHECK(scale_step(61, 1, 0, ScaleType::Major) == 62 && scale_step(61, -1, 0, ScaleType::Major) == 60);
+  CHECK(scale_step(60, 3, 2, ScaleType::MinorPentatonic) == 67);  // D minor pentatonic: C, D, F, G
+  CHECK(scale_step(127, 1, 0, ScaleType::Major) == -1 && scale_step(0, -1, 0, ScaleType::Chromatic) == -1);
+  // Random pitch: in the scale, no more than the amount, a chord moving as one.
+  std::vector<Note> mel = notes;
+  for (Note& n : mel) n.pitch = 60;
+  mel[16].pitch = 64;
+  p = VaryParams();
+  p.target = VaryTarget::Pitch;
+  p.scale = ScaleType::Major;
+  p.amount = 3;
+  bool pitched = false;
+  for (uint32_t seed = 1; seed < 20; ++seed) {
+    p.seed = seed;
+    const std::vector<Note> rp = vary_notes(mel, p, ctx);
+    for (size_t i = 0; i < rp.size(); ++i) {
+      CHECK(in_scale(rp[i].pitch, 0, ScaleType::Major));
+      CHECK(rp[i].pitch >= 55 && rp[i].pitch <= 69);  // G3 to A4: 3 steps each way (from E4 for the chord's top)
+      CHECK(rp[i].start == mel[i].start && rp[i].velocity == mel[i].velocity);
+      pitched |= rp[i].pitch != mel[i].pitch;
+    }
+    CHECK_MSG(scale_step(rp[3].pitch, 2, 0, ScaleType::Major) == rp[16].pitch, "%d %d", rp[3].pitch, rp[16].pitch);
+  }
+  CHECK(pitched);
+  // Ramp pitch: from the first note to the last, rising, on the scale; the chord's lowest note on
+  // the line and its shape kept.
+  p.mode = VaryMode::Ramp;
+  p.from = 60;
+  p.to = 72;
+  const std::vector<Note> rp = vary_notes(mel, p, ctx);
+  CHECK(rp[0].pitch == 60 && rp[15].pitch == 72);
+  for (size_t i = 1; i < 16; ++i) CHECK(rp[i].pitch >= rp[i - 1].pitch && in_scale(rp[i].pitch, 0, ScaleType::Major));
+  CHECK(scale_step(rp[3].pitch, 2, 0, ScaleType::Major) == rp[16].pitch);
+  // Chromatic: any note, the line rounded.
+  p.scale = ScaleType::Chromatic;
+  CHECK_MSG(vary_notes(mel, p, ctx)[7].pitch == 66, "%d", vary_notes(mel, p, ctx)[7].pitch);  // 60 + 12 * 7/15 = 65.6
+}
+
+// The Randomize panel: live, B puts the notes back, A keeps them as one undo step, Y rolls again.
+void test_ui_randomize() {
+  UiDriver ui;
+  ui.tap(twill::kRight, twill::kSelect);  // the demo's first clip, in the roll
+  ui.step(twill::kY);                     // Y + A: select all
+  ui.step(twill::kY | twill::kA);
+  ui.step(twill::kY);
+  ui.step(0);
+  const std::vector<twill::Note> before = ui.clip().notes;
+  CHECK(before.size() >= 4);
+  const bool could_undo = ui.app.history().can_undo();
+  const uint64_t rev = ui.app.history().revision();
+  auto open = [&] {
+    ui.tap(twill::kX);
+    CHECK(ui.go_to_row("Transform"));
+    ui.tap(twill::kA);
+    CHECK_MSG(ui.app.inspector_title().rfind("Transform ", 0) == 0, "%s", ui.app.inspector_title().c_str());
+  };
+  open();
+  // Live: velocities already varied (+/-10), nothing else.
+  bool varied = false;
+  for (size_t i = 0; i < before.size(); ++i) {
+    const twill::Note& n = ui.clip().notes[i];
+    CHECK(n.start == before[i].start && n.pitch == before[i].pitch);
+    CHECK(std::abs(int(n.velocity) - int(before[i].velocity)) <= 10);
+    varied |= n.velocity != before[i].velocity;
+  }
+  CHECK(varied);
+  // B: back as they were, and no undo step left behind.
+  ui.tap(twill::kB);
+  CHECK(!ui.app.inspector_open());
+  CHECK(ui.clip().notes == before);
+  CHECK(ui.app.history().can_undo() == could_undo);
+  // Every row explains itself, in every mode and for every setting.
+  open();
+  for (int mode = 0; mode < 3; ++mode) {
+    CHECK(ui.go_to_row("Mode"));
+    if (mode) ui.tap(twill::kRight);
+    for (int setting = 0; setting < 6; ++setting) {
+      for (const twill::InspectorField& f : ui.app.inspector_fields()) {
+        CHECK_MSG(!f.help.empty(), "%s", f.label.c_str());
+        // The band shows 4 lines (the panel's width, less its padding, in the help's size).
+        const size_t lines = twill::wrap(twill::Font::get(twill::FontFace::Regular, 12), f.help, 250 - 24).size();
+        CHECK_MSG(lines <= 3, "%s: %zu lines", f.help.c_str(), lines);
+      }
+      if (!ui.go_to_row("Setting")) break;
+      ui.tap(twill::kRight);
+    }
+  }
+  ui.tap(twill::kB);
+  CHECK(ui.clip().notes == before);
+  // A held while Left / Right change a value keeps nothing: the panel stays open.
+  open();
+  CHECK(ui.go_to_row("Amount"));
+  ui.step(twill::kA);
+  ui.step(twill::kA | twill::kLeft);
+  ui.step(twill::kA);
+  ui.step(0);
+  CHECK(ui.app.inspector_open());
+  ui.tap(twill::kB);
+  CHECK(ui.clip().notes == before);
+  // Y rolls again; A keeps; one undo takes it all back.
+  open();
+  const std::vector<twill::Note> first_roll = ui.clip().notes;
+  ui.tap(twill::kY);
+  CHECK(ui.clip().notes != first_roll);
+  const std::vector<twill::Note> kept = ui.clip().notes;
+  ui.tap(twill::kA);
+  CHECK(!ui.app.inspector_open());
+  CHECK(ui.clip().notes == kept);
+  CHECK(ui.app.history().revision() != rev);
+  ui.app.history().undo();
+  CHECK(ui.clip().notes == before);
+  // Setting: after Velocity, Probability and Timing come the sound's settings, locked or not; a note
+  // without the lock gets one (unless it has 4). B takes them all away again.
+  open();
+  CHECK(ui.go_to_row("Setting"));
+  ui.tap(twill::kRight, 0, 3);
+  CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value() == "Pitch");
+  CHECK(ui.go_to_row("Scale"));  // Pitch's own row
+  CHECK(ui.go_to_row("Setting"));
+  ui.tap(twill::kRight);
+  CHECK(!ui.go_to_row("Scale"));  // gone again
+  CHECK(ui.go_to_row("Setting"));
+  const std::string setting = ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value();
+  CHECK_MSG(setting != "Velocity" && setting != "Probability" && setting != "Timing" && setting != "?", "%s", setting.c_str());
+  int pid = -1;
+  for (twill::ParamId id : twill::automatable_params(ui.app.project().tracks[size_t(ui.app.track())]))
+    if (twill::param_name(ui.app.project().tracks[size_t(ui.app.track())], id) == setting) pid = id;
+  CHECK(pid >= 0);
+  for (size_t i = 0; i < before.size(); ++i)
+    if (before[i].num_locks < twill::kMaxLocksPerNote || before[i].lock(twill::ParamId(pid))) CHECK(ui.clip().notes[i].lock(twill::ParamId(pid)));
+  ui.tap(twill::kB);
+  CHECK(ui.clip().notes == before);
+  // Ramp: the first note (in time) gets From, the last To; Up/Down on From changes it live.
+  open();
+  ui.tap(twill::kRight);  // Mode: Ramp
+  CHECK(ui.app.inspector_fields()[0].value() == "Ramp");
+  CHECK(ui.go_to_row("From"));
+  for (int i = 0; i < 13; ++i) ui.tap(twill::kLeft, twill::kR);  // R: steps of 10, down to 1
+  CHECK_MSG(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value() == "1", "%s", ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value().c_str());
+  twill::Tick first_t = before[0].start, last_t = before[0].start;
+  for (const twill::Note& n : before) first_t = std::min(first_t, n.start), last_t = std::max(last_t, n.start);
+  uint8_t last_v = 0;
+  for (const twill::Note& n : before) if (n.start == last_t) last_v = n.velocity;
+  for (const twill::Note& n : ui.clip().notes) {
+    if (n.start == first_t) CHECK(n.velocity == 1);
+    if (n.start == last_t) CHECK(n.velocity == last_v);
+  }
+  // Humanize: timing moves (bar lines stay); B puts it all back.
+  ui.tap(twill::kUp, 0);
+  CHECK(ui.go_to_row("Mode"));
+  ui.tap(twill::kRight);
+  CHECK(ui.app.inspector_fields()[0].value() == "Humanize");
+  for (size_t i = 0; i < before.size(); ++i)
+    if (before[i].start % ui.app.project().bar_ticks() == 0) CHECK(ui.clip().notes[i].start == before[i].start);
+  ui.tap(twill::kB);
+  CHECK(ui.clip().notes == before);
+  CHECK(ui.app.history().can_undo() == could_undo);
+}
+
+// With notes selected, X and copy are for the selection even with the cursor on a note outside it
+// (just taken out of it with Y): the panel says so.
+void test_ui_note_panel_follows_selection() {
+  UiDriver ui;
+  ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
+  ui.tap(twill::kRight);
+  if (!ui.app.roll().note_under_cursor()) ui.tap(twill::kA);  // a note under the cursor
+  CHECK(ui.app.roll().note_under_cursor() != nullptr);
+  ui.step(twill::kY);  // Y + A: select all
+  ui.step(twill::kY | twill::kA);
+  ui.step(twill::kY);
+  ui.step(0);
+  const size_t all = ui.app.roll().selection().size();
+  CHECK(all >= 2);
+  ui.tap(twill::kY);  // the note under the cursor out of the selection
+  CHECK(ui.app.roll().selection().size() == all - 1);
+  ui.tap(twill::kX);
+  CHECK_MSG(ui.app.inspector_title() == std::to_string(all - 1) + " selected notes", "%s", ui.app.inspector_title().c_str());
+  ui.tap(twill::kB);
+  ui.tap(twill::kY, twill::kSelect);  // copy
+  CHECK(ui.app.note_clipboard().size() == all - 1);
+}
+
 void test_ui_note_panel_start_length_snap() {
   UiDriver ui;
   ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
@@ -2536,8 +2818,8 @@ void test_ui_note_panel_start_length_snap() {
   for (const twill::Note& x : ui.clip().notes)
     if (x.pitch == pitch && x.start == Q / 4 + fine) n = &x;
   CHECK(n && n->length == Q / 4 - fine);
-  ui.tap(twill::kDown);
-  ui.tap(twill::kA);      // Snap to grid
+  CHECK(ui.go_to_row("Snap to grid"));
+  ui.tap(twill::kA);
   n = nullptr;
   for (const twill::Note& x : ui.clip().notes)
     if (x.pitch == pitch && x.start == Q / 4) n = &x;
@@ -4386,7 +4668,7 @@ void test_ui_menu_opens_project() {
   // X on the note is still the note's panel; Select + X is Menu: the clip's panel, and again to
   // close it.
   ui.tap(twill::kX);
-  CHECK(ui.app.inspector_title() == "1 note");
+  CHECK_MSG(ui.app.inspector_title().rfind("Note ", 0) == 0, "%s", ui.app.inspector_title().c_str());
   ui.tap(twill::kB);
   ui.tap(twill::kX, twill::kSelect);
   CHECK_MSG(ui.app.inspector_title() == "Clip", "panel \"%s\"", ui.app.inspector_title().c_str());
@@ -4917,6 +5199,75 @@ void test_battery_label() {
 
 // The Battery setting: its row only where there's a battery, off to start with, kept for the next
 // start, and the top bar's readout redrawn when the charge changes (asked every few seconds, not every frame).
+// Sound output (design §6): Automatic follows a USB output in and out; a chosen output is
+// remembered, and comes back when plugged in again; no row where the system offers no choice.
+void test_ui_sound_output() {
+  UiDriver ui;
+  const auto labels = [&] {
+    std::string l;
+    for (const twill::InspectorField& f : ui.app.inspector_fields()) l += f.label + ",";
+    return l;
+  };
+  ui.tap(twill::kMenu);
+  CHECK(labels().find("Sound output") == std::string::npos);
+  ui.tap(twill::kB);
+  using Out = twill::Platform::AudioOutput;
+  const Out speaker{"", "Built-in Audio", false, true};
+  const Out usb{"usb-node", "USB-C to 3.5mm Headphone Jack Adapter Analog Stereo", true, false};
+  // The handheld's own: already playing through it, so nothing reopens.
+  ui.platform.outputs = {speaker};
+  ui.platform.outputs_changed = true;
+  int opens = ui.platform.audio_opens;
+  ui.step(0);
+  CHECK(ui.platform.audio_opens == opens);
+  // A USB adapter plugged in: Automatic moves the sound to it.
+  ui.platform.outputs = {speaker, usb};
+  ui.platform.outputs_changed = true;
+  ui.step(0);
+  CHECK(ui.platform.audio_opens == opens + 1);
+  CHECK(ui.platform.output_opened == "usb-node");
+  ui.tap(twill::kMenu);
+  CHECK_MSG(labels().find("Sound output,Audio buffer,") != std::string::npos, "%s", labels().c_str());
+  // The main menu has no help lines: one row's would leave a blank band on all the others.
+  for (const twill::InspectorField& f : ui.app.inspector_fields()) CHECK_MSG(f.help.empty(), "%s", f.label.c_str());
+  CHECK(ui.go_to_row("Sound output"));
+  const auto value = [&] { return ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value(); };
+  CHECK_MSG(value() == "Auto: USB-C to 3.5mm Headp...", "%s", value().c_str());
+  // Built-in, chosen: back to the speaker, and kept.
+  ui.tap(twill::kRight);
+  CHECK(value() == "Built-in");
+  CHECK(ui.platform.output_opened.empty());
+  CHECK(ui.app.setting("out.device") == "built-in");
+  // The adapter, by name.
+  ui.tap(twill::kRight);
+  CHECK(value() == "USB-C to 3.5mm Headp...");
+  CHECK(ui.platform.output_opened == "usb-node");
+  CHECK(ui.app.setting("out.device") == usb.label);
+  ui.tap(twill::kB);
+  // Unplugged: the speaker until it's back.
+  opens = ui.platform.audio_opens;
+  ui.platform.outputs = {speaker};
+  ui.platform.outputs_changed = true;
+  ui.step(0);
+  CHECK(ui.platform.output_opened.empty());
+  ui.tap(twill::kMenu);
+  CHECK(ui.go_to_row("Sound output"));
+  CHECK_MSG(value() == "USB-C to 3.5mm Headp... (unplugged)", "%s", value().c_str());
+  ui.tap(twill::kB);
+  ui.platform.outputs = {speaker, usb};
+  ui.platform.outputs_changed = true;
+  ui.step(0);
+  CHECK(ui.platform.output_opened == "usb-node");
+  CHECK(ui.platform.audio_opens == opens + 2);
+  // Round to Automatic: still the adapter, so it stays open.
+  ui.tap(twill::kMenu);
+  CHECK(ui.go_to_row("Sound output"));
+  ui.tap(twill::kRight);
+  CHECK(ui.app.setting("out.device").empty());
+  CHECK(ui.platform.audio_opens == opens + 2);
+  ui.tap(twill::kB);
+}
+
 void test_ui_battery() {
   using twill::App;
   {  // No battery here (a desktop, the browser): no row, and turning it on shows nothing.
@@ -7170,6 +7521,10 @@ int main(int argc, char** argv) {
       {"battery_hook", test_battery_hook},
       {"battery_label", test_battery_label},
       {"ui_battery", test_ui_battery},
+      {"vary_notes", test_vary_notes},
+      {"ui_randomize", test_ui_randomize},
+      {"ui_note_panel_follows_selection", test_ui_note_panel_follows_selection},
+      {"ui_sound_output", test_ui_sound_output},
       {"fit_text", test_fit_text},
       {"ui_pick_multisample", test_ui_pick_multisample},
       {"sfz_reader", test_sfz_reader},

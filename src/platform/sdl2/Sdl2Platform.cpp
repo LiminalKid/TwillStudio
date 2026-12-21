@@ -609,7 +609,21 @@ bool Sdl2Platform::audio_open(int rate, int block, AudioCallback cb, void* user)
   audio_late_run_ = audio_ok_run_ = 0;
 #endif
   audio_real_time_.store(false, std::memory_order_relaxed);
-  audio_dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, allow);
+  audio_dev_ = 0;
+#ifdef __linux__
+  // A chosen output: SDL's ALSA backend opens AUDIODEV as its default device.
+  if (!output_id_.empty()) {
+    const char* was = std::getenv("AUDIODEV");
+    const std::string keep = was ? was : "";
+    setenv("AUDIODEV", output_id_.c_str(), 1);
+    audio_dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, allow);
+    if (was) setenv("AUDIODEV", keep.c_str(), 1);
+    else unsetenv("AUDIODEV");
+    if (audio_dev_) log("sound opened as %s", output_id_.c_str());
+    else log("sound output %s didn't open (%s): the default instead", output_id_.c_str(), SDL_GetError());
+  }
+#endif
+  if (!audio_dev_) audio_dev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, allow);
   if (!audio_dev_) {
     log("SDL_OpenAudioDevice failed: %s", SDL_GetError());
     return false;
@@ -628,6 +642,163 @@ void Sdl2Platform::audio_close() {
   audio_dev_ = 0;
   audio_real_time_.store(false, std::memory_order_relaxed);  // no audio thread: the helpers needn't be
   compressor_.restore();
+}
+
+#ifdef __linux__
+namespace {
+std::string read_text(const char* path) {
+  std::string s;
+  if (FILE* f = std::fopen(path, "r")) {
+    char buf[1024];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    std::fclose(f);
+  }
+  return s;
+}
+std::string trimmed(std::string s) {
+  while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t' || s.back() == '"')) s.pop_back();
+  size_t i = 0;
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '"')) ++i;
+  return s.substr(i);
+}
+}  // namespace
+#endif
+
+std::vector<Platform::AudioOutput> Sdl2Platform::list_outputs() const {
+  std::vector<AudioOutput> out;
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+  const char* driver = SDL_GetCurrentAudioDriver();
+  if (!handheld_ || !driver || std::strcmp(driver, "alsa") != 0) return out;
+  // PipeWire (KNULLI): it holds the cards, so an output is one of its sinks, opened through its
+  // ALSA plugin with that sink as the target. pactl names them; it needs the runtime folder.
+  const char* run = std::getenv("XDG_RUNTIME_DIR");
+  const std::string run_dir = run && *run ? run : "/var/run";
+  const bool pipewire = access((run_dir + "/pipewire-0").c_str(), F_OK) == 0;
+  if (pipewire) {
+    // The plugin's name for its target: PLAYBACK_NODE in older PipeWire, NODE since (KNULLI's beta).
+    std::string node_arg = "NODE";
+    for (const char* conf : {"/etc/alsa/conf.d/50-pipewire.conf", "/usr/share/alsa/alsa.conf.d/50-pipewire.conf"}) {
+      const std::string text = read_text(conf);
+      if (text.empty()) continue;
+      if (text.find("PLAYBACK_NODE") != std::string::npos) node_arg = "PLAYBACK_NODE";
+      break;
+    }
+    const std::string cmd = "XDG_RUNTIME_DIR='" + run_dir + "' LANG=C pactl list sinks 2>/dev/null";
+    if (FILE* f = popen(cmd.c_str(), "r")) {
+      char line[1024];
+      AudioOutput o;
+      std::string name, api, bus;
+      auto finish = [&] {
+        if (!name.empty() && name != "auto_null") {
+          o.id = "pipewire:" + node_arg + "=\"" + name + "\"";
+          if (o.label.empty()) o.label = name;
+          o.usb = bus == "usb";
+          o.built_in = !o.usb && api == "alsa";
+          out.push_back(o);
+        }
+        o = AudioOutput();
+        name.clear(), api.clear(), bus.clear();
+      };
+      while (std::fgets(line, sizeof line, f)) {
+        const std::string l = line;
+        if (l.rfind("Sink #", 0) == 0) finish();
+        else if (l.rfind("\tName: ", 0) == 0) name = trimmed(l.substr(7));
+        else if (l.rfind("\tDescription: ", 0) == 0) o.label = trimmed(l.substr(14));
+        else if (l.find("device.api = ") != std::string::npos) api = trimmed(l.substr(l.find('=') + 1));
+        else if (l.find("device.bus = ") != std::string::npos) bus = trimmed(l.substr(l.find('=') + 1));
+      }
+      finish();
+      pclose(f);
+    }
+    // Only the first built-in counts as the handheld's own.
+    bool seen = false;
+    for (auto& o : out) {
+      if (o.built_in && seen) o.built_in = false;
+      seen = seen || o.built_in;
+    }
+    return out;  // none if pactl isn't there: the system's default it is
+  }
+  // No PipeWire (NextUI, the stock TrimUI system): the cards. The handheld's own is the first that
+  // isn't USB, opened as the playback device the system's /etc/asound.conf makes its default
+  // (TrimUI's: "Playback", the codec's dmix with the software volume the volume buttons set).
+  // Not ALSA's "default" itself: NextUI's audio monitor points that at a USB card when one is
+  // plugged in, in an .asoundrc in its home folder. The others directly.
+  std::string own = "default";
+  {
+    const std::string conf = read_text("/etc/asound.conf");
+    const size_t def = conf.find("pcm.!default");
+    const size_t pb = def == std::string::npos ? def : conf.find("playback.pcm", def);
+    const size_t q1 = pb == std::string::npos ? pb : conf.find('"', pb);
+    const size_t q2 = q1 == std::string::npos ? q1 : conf.find('"', q1 + 1);
+    const size_t next_block = def == std::string::npos ? def : conf.find("\npcm.", def + 1);
+    if (q2 != std::string::npos && (next_block == std::string::npos || q2 < next_block) && q2 > q1 + 1)
+      own = conf.substr(q1 + 1, q2 - q1 - 1);
+  }
+  const std::string cards = read_text("/proc/asound/cards");
+  size_t at = 0;
+  bool built_in = false;
+  while (at < cards.size()) {
+    size_t end = cards.find('\n', at);
+    if (end == std::string::npos) end = cards.size();
+    const std::string line = cards.substr(at, end - at);
+    at = end + 1;
+    // " 1 [A              ]: USB-Audio - USB-C to 3.5mm Headphone Jack A"
+    int num = -1;
+    char id[64] = {0};
+    if (std::sscanf(line.c_str(), " %d [%63[^] ]", &num, id) != 2) continue;
+    int dev = -1;
+    for (int d = 0; d < 8 && dev < 0; ++d)
+      if (access(("/proc/asound/card" + std::to_string(num) + "/pcm" + std::to_string(d) + "p").c_str(), F_OK) == 0) dev = d;
+    if (dev < 0) continue;  // nothing to play through
+    const size_t dash = line.find(" - ");
+    AudioOutput o;
+    o.label = dash == std::string::npos ? std::string(id) : trimmed(line.substr(dash + 3));
+    o.usb = line.find("USB-Audio") != std::string::npos;
+    o.built_in = !o.usb && !built_in;
+    built_in = built_in || o.built_in;
+    o.id = o.built_in ? own : "plughw:CARD=" + std::string(id) + ",DEV=" + std::to_string(dev);
+    out.push_back(o);
+  }
+#endif
+  return out;
+}
+
+std::vector<Platform::AudioOutput> Sdl2Platform::audio_outputs() {
+  if (!outputs_listed_) {
+#ifdef __linux__
+    cards_seen_ = read_text("/proc/asound/cards");
+#endif
+    outputs_ = list_outputs();
+    outputs_listed_ = true;
+    outputs_checked_us_ = micros();
+  }
+  return outputs_;
+}
+
+// Once a second, the kernel's list of cards (a small file in memory); when it changes, the outputs
+// are listed again, then a few more times, a second apart, since PipeWire adds its sink a moment
+// after the card appears.
+bool Sdl2Platform::audio_outputs_changed() {
+#ifdef __linux__
+  if (!handheld_ || !outputs_listed_) return false;
+  const uint64_t now = micros();
+  if (now - outputs_checked_us_ < 1000000) return false;
+  outputs_checked_us_ = now;
+  const std::string cards = read_text("/proc/asound/cards");
+  if (cards != cards_seen_) {
+    cards_seen_ = cards;
+    outputs_retries_ = 5;
+  }
+  if (outputs_retries_ == 0) return false;
+  --outputs_retries_;
+  std::vector<AudioOutput> now_list = list_outputs();
+  if (now_list == outputs_) return false;
+  outputs_ = std::move(now_list);
+  return true;
+#else
+  return false;
+#endif
 }
 
 // Recording. Not in the browser; on a handheld only when TWILL_CAPTURE=1 is set, by the launchers of

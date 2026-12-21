@@ -151,7 +151,7 @@ const Note* PianoRollView::note_under_cursor() const {
   return best;
 }
 
-std::vector<uint32_t> PianoRollView::targets() {
+std::vector<uint32_t> PianoRollView::targets(bool selection_first) {
   const Clip* clip = app_.open_clip();
   if (!clip) return {};
   std::vector<uint32_t> sel;
@@ -159,7 +159,7 @@ std::vector<uint32_t> PianoRollView::targets() {
     if (clip->find(id)) sel.push_back(id);
   selection_ = sel;
   const Note* n = note_under_cursor();
-  if (!sel.empty() && (!n || contains(sel, n->id))) return sel;
+  if (!sel.empty() && (selection_first || !n || contains(sel, n->id))) return sel;
   if (n) return {n->id};
   return {};
 }
@@ -287,7 +287,7 @@ void PianoRollView::select_all() {
 
 void PianoRollView::copy() {
   const Clip* clip = app_.open_clip();
-  const std::vector<uint32_t> ids = targets();
+  const std::vector<uint32_t> ids = targets(true);
   if (!clip || ids.empty()) {
     app_.message("Nothing to copy: select notes, or put the cursor on one");
     return;
@@ -342,7 +342,8 @@ void PianoRollView::open_settings() {
   if (!clip) return;
   const uint32_t cid = clip->id;
   std::vector<InspectorField> fields;
-  std::vector<uint32_t> ids = targets();
+  std::vector<uint32_t> ids = targets(true);
+  const bool selected = !selection_.empty();
 
   if (!ids.empty()) {
     // The selected notes: values shown are the first note's; changes apply to all.
@@ -397,6 +398,8 @@ void PianoRollView::open_settings() {
                         const Tick by = step * (coarse ? s : fine);
                         change_all([&](Note& n) { n.length = std::max(fine, std::min<Tick>(clip_len - n.start, n.length + by)); });
                       }});
+    fields.push_back({"Transform", [] { return std::string("press A"); }, nullptr, [this, cid, ids] { open_randomize(cid, ids); }});
+    fields.back().opens = true;
     fields.push_back({"Snap to grid", [] { return std::string("press A"); }, nullptr,
                       [change_all, s, clip_len, &app] {
                         change_all([&](Note& n) { snap_note(n, s, clip_len); });
@@ -449,12 +452,314 @@ void PianoRollView::open_settings() {
                         });
                         app.message("Locks cleared");
                       }});
-    char title[32];
-    std::snprintf(title, sizeof title, ids.size() == 1 ? "1 note" : "%zu notes", ids.size());
+    // Says which it is: the selection, or the one note under the cursor.
+    std::string title;
+    if (selected) title = std::to_string(ids.size()) + (ids.size() == 1 ? " selected note" : " selected notes");
+    else if (const Note* n = first()) title = "Note " + note_name(n->pitch);
+    else title = "Note";
     app.open_inspector(title, std::move(fields));
     return;
   }
   open_clip_settings();
+}
+
+// --- Transform (Randomize, Ramp, Humanize) ------------------------------------------------------------------------------
+
+VaryContext PianoRollView::vary_context() const {
+  const Project& p = app_.project();
+  VaryContext ctx;
+  ctx.tempo = p.tempo;
+  ctx.beat = p.beat_ticks();
+  ctx.bar = p.bar_ticks();
+  const Clip* c = p.find_clip(rz_.clip);
+  ctx.clip_length = c ? c->length : 0;
+  if (rz_.p.target == VaryTarget::Lock) ctx.lock_default = p.track_param(app_.track(), rz_.p.lock);
+  return ctx;
+}
+
+void PianoRollView::randomize_undo() {
+  // Only if its change is still the last step (an undo by hand while the panel was open took it).
+  if (rz_.applied && app_.history().revision() == rz_.revision) app_.history().undo();
+  rz_.applied = false;
+}
+
+void PianoRollView::randomize_apply() {
+  randomize_undo();
+  int full = 0;
+  const std::vector<Note> out = vary_notes(rz_.originals, rz_.p, vary_context(), &full);
+  bool changed = false;
+  for (size_t i = 0; i < out.size(); ++i) changed |= !(out[i] == rz_.originals[i]);
+  if (changed) {
+    EditHistory& h = app_.history();
+    h.begin_group();
+    for (size_t i = 0; i < out.size(); ++i)
+      if (!(out[i] == rz_.originals[i])) h.change_note(rz_.clip, out[i]);
+    h.end_group();
+    rz_.applied = true;
+    rz_.revision = h.revision();
+  }
+  if (full) app_.message("Up to 4 locks per note: " + std::to_string(full) + (full == 1 ? " note" : " notes") + " left as before", 3);
+  app_.invalidate_all();
+}
+
+void PianoRollView::randomize_defaults() {
+  VaryParams& p = rz_.p;
+  switch (p.target) {
+    case VaryTarget::Velocity: p.amount = 10; break;
+    case VaryTarget::Probability: p.amount = 10; break;
+    case VaryTarget::Timing: p.amount = 8; break;
+    case VaryTarget::Lock: p.amount = 10; break;
+    case VaryTarget::Pitch: p.amount = 2; break;
+  }
+  // Ramp: from the first note's value to the last's (in time); timing, from no change to none.
+  const VaryContext ctx = vary_context();
+  const Note* first = nullptr;
+  const Note* last = nullptr;
+  for (const Note& n : rz_.originals) {
+    if (!first || n.start < first->start) first = &n;
+    if (!last || n.start > last->start) last = &n;
+  }
+  p.from = first ? vary_value(*first, p, ctx) : 0;
+  p.to = last ? vary_value(*last, p, ctx) : 0;
+  if (p.target == VaryTarget::Pitch && first && last) {  // a chord's lowest note
+    for (const Note& n : rz_.originals) {
+      if (n.start == first->start) p.from = std::min(p.from, float(n.pitch));
+      if (n.start == last->start) p.to = std::min(p.to, float(n.pitch));
+    }
+  }
+}
+
+void PianoRollView::open_randomize(uint32_t clip, std::vector<uint32_t> ids) {
+  const Clip* c = app_.project().find_clip(clip);
+  if (!c) return;
+  rz_ = Randomize();
+  rz_.clip = clip;
+  for (uint32_t id : ids)
+    if (const Note* n = c->find(id)) {
+      rz_.ids.push_back(id);
+      rz_.originals.push_back(*n);
+      for (int i = 0; i < n->num_locks; ++i)
+        if (std::find(rz_.locks.begin(), rz_.locks.end(), n->locks[i].id) == rz_.locks.end()) rz_.locks.push_back(n->locks[i].id);
+    }
+  if (rz_.originals.empty()) return;
+  // Then every per-note setting of the track's sound, locked or not: a note without the lock gets one.
+  for (ParamId pid : automatable_params(app_.project().tracks[size_t(app_.track())]))
+    if (pid < 100 && std::find(rz_.locks.begin(), rz_.locks.end(), pid) == rz_.locks.end()) rz_.locks.push_back(pid);
+  rz_.p.seed = uint32_t(app_.platform().micros()) | 1u;
+  rz_.p.key = app_.project().key;
+  rz_.p.scale = app_.project().scale;
+  randomize_defaults();
+  randomize_apply();
+  randomize_panel(0);
+}
+
+void PianoRollView::randomize_panel(int row) {
+  App& app = app_;
+  VaryParams& p = rz_.p;
+  const Track& track = app.project().tracks[size_t(app.track())];
+  std::vector<InspectorField> fields;
+  auto changed = [this] { randomize_apply(); };
+  // Mode: the rows below are its own, so changing it builds the panel again.
+  fields.push_back({"Mode",
+                    [&p] {
+                      static const char* const names[] = {"Random", "Ramp", "Humanize"};
+                      return std::string(names[int(p.mode)]);
+                    },
+                    [this, &p](int step, bool) {
+                      p.mode = VaryMode((int(p.mode) + step + 3) % 3);
+                      if (p.mode == VaryMode::Humanize) p.target = VaryTarget::Velocity;
+                      randomize_defaults();
+                      randomize_apply();
+                      randomize_panel(0);
+                    }});
+  if (p.mode != VaryMode::Humanize) {
+    // Setting: velocity, probability, timing, pitch, the settings locked on the notes, then the
+    // track's other per-note settings.
+    static const VaryTarget kFixed[] = {VaryTarget::Velocity, VaryTarget::Probability, VaryTarget::Timing, VaryTarget::Pitch};
+    static constexpr int n_fixed = 4;
+    const int n_targets = n_fixed + int(rz_.locks.size());
+    auto index = [this, &p] {
+      if (p.target != VaryTarget::Lock) return int(std::find(kFixed, kFixed + n_fixed, p.target) - kFixed);
+      const auto it = std::find(rz_.locks.begin(), rz_.locks.end(), p.lock);
+      return n_fixed + int(it - rz_.locks.begin());
+    };
+    fields.push_back({"Setting",
+                      [&p, &track] {
+                        switch (p.target) {
+                          case VaryTarget::Velocity: return std::string("Velocity");
+                          case VaryTarget::Probability: return std::string("Probability");
+                          case VaryTarget::Timing: return std::string("Timing");
+                          case VaryTarget::Pitch: return std::string("Pitch");
+                          case VaryTarget::Lock: return param_name(track, p.lock);
+                        }
+                        return std::string();
+                      },
+                      [this, &p, index, n_targets](int step, bool) {
+                        const int i = (index() + step + n_targets) % n_targets;
+                        if (i < n_fixed) p.target = kFixed[i];
+                        else p.target = VaryTarget::Lock, p.lock = rz_.locks[size_t(i - n_fixed)];
+                        randomize_defaults();
+                        randomize_apply();
+                        // Pitch has rows of its own (the key and scale), and the explanations change.
+                        randomize_panel(app_.inspector_selection());
+                      }});
+    if (p.target == VaryTarget::Pitch) {
+      fields.push_back({"Scale", [&p] { return std::string(scale_name(p.scale)); },
+                        [this, &p, changed](int step, bool) {
+                          const int n = int(ScaleType::kCount);
+                          const bool was_chromatic = p.scale == ScaleType::Chromatic;
+                          p.scale = ScaleType((int(p.scale) + step + n) % n);
+                          changed();
+                          // Key only matters for a scale.
+                          if (was_chromatic != (p.scale == ScaleType::Chromatic)) randomize_panel(app_.inspector_selection());
+                        }});
+      if (p.scale != ScaleType::Chromatic)
+        fields.push_back({"Key", [&p] { return std::string(key_name(p.key)); },
+                          [&p, changed](int step, bool) {
+                            p.key = (p.key + step + 12) % 12;
+                            changed();
+                          }});
+    }
+  }
+  auto ms = [](float v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%+.0f ms", double(v));
+    return std::string(std::fabs(v) < 0.5f ? "0 ms" : b);
+  };
+  if (p.mode == VaryMode::Random) {
+    fields.push_back({"Amount",
+                      [&p] {
+                        const int a = int(std::lround(p.amount));
+                        switch (p.target) {
+                          case VaryTarget::Velocity: return "+/-" + std::to_string(a);
+                          case VaryTarget::Timing: return "+/-" + std::to_string(a) + " ms";
+                          case VaryTarget::Pitch: return "+/-" + std::to_string(a) + (a == 1 ? " note" : " notes");
+                          default: return "+/-" + std::to_string(a) + "%";
+                        }
+                      },
+                      [&p, changed](int step, bool coarse) {
+                        const float most = p.target == VaryTarget::Velocity ? 64 : p.target == VaryTarget::Pitch ? 24 : 50;
+                        p.amount = std::max(1.0f, std::min(most, p.amount + float(step * (coarse ? 10 : 1))));
+                        changed();
+                      }});
+  } else if (p.mode == VaryMode::Ramp) {
+    auto show = [&p, &track, ms](float v) {
+      switch (p.target) {
+        case VaryTarget::Velocity: return std::to_string(int(std::lround(v)));
+        case VaryTarget::Probability: return std::to_string(int(std::lround(v))) + "%";
+        case VaryTarget::Timing: return ms(v);
+        case VaryTarget::Pitch: return note_name(int(std::lround(v)));
+        case VaryTarget::Lock: return format_track_param(track, p.lock, v);
+      }
+      return std::string();
+    };
+    auto step_value = [&p, &track](float v, int step, bool coarse) {
+      switch (p.target) {
+        case VaryTarget::Velocity: return std::max(1.0f, std::min(127.0f, v + float(step * (coarse ? 10 : 1))));
+        case VaryTarget::Probability: return std::max(0.0f, std::min(100.0f, v + float(step * (coarse ? 10 : 1))));
+        case VaryTarget::Timing: return std::max(-50.0f, std::min(50.0f, v + float(step * (coarse ? 10 : 1))));
+        case VaryTarget::Lock: return step_track_param(track, p.lock, v, step, coarse, 0.01f);
+        case VaryTarget::Pitch: {  // a note of the scale, or an octave
+          const int to = coarse ? int(std::lround(v)) + 12 * step : scale_step(int(std::lround(v)), step, p.key, p.scale);
+          return to >= 0 && to < 128 ? float(to) : v;
+        }
+      }
+      return v;
+    };
+    fields.push_back({"From", [&p, show] { return show(p.from); },
+                      [&p, step_value, changed](int step, bool coarse) {
+                        p.from = step_value(p.from, step, coarse);
+                        changed();
+                      }});
+    fields.push_back({"To", [&p, show] { return show(p.to); },
+                      [&p, step_value, changed](int step, bool coarse) {
+                        p.to = step_value(p.to, step, coarse);
+                        changed();
+                      }});
+  } else {
+    fields.push_back({"Timing", [&p] { return "+/-" + std::to_string(int(std::lround(p.drift_ms))) + " ms"; },
+                      [&p, changed](int step, bool coarse) {
+                        p.drift_ms = std::max(1.0f, std::min(50.0f, p.drift_ms + float(step * (coarse ? 10 : 1))));
+                        changed();
+                      }});
+    fields.push_back({"Lands on",
+                      [&p] {
+                        static const char* const names[] = {"Each bar", "Each beat", "Anywhere"};
+                        return std::string(names[int(p.anchor)]);
+                      },
+                      [&p, changed](int step, bool) {
+                        p.anchor = VaryAnchor((int(p.anchor) + step + 3) % 3);
+                        changed();
+                      }});
+    fields.push_back({"Velocity",
+                      [&p] {
+                        const int a = int(std::lround(p.velocity_amount));
+                        return a ? "+/-" + std::to_string(a) : std::string("Off");
+                      },
+                      [&p, changed](int step, bool coarse) {
+                        p.velocity_amount = std::max(0.0f, std::min(32.0f, p.velocity_amount + float(step * (coarse ? 10 : 1))));
+                        changed();
+                      }});
+  }
+  // What each row does, for the mode and setting chosen: shown along the panel's bottom.
+  const bool timing = p.target == VaryTarget::Timing, pitch = p.target == VaryTarget::Pitch,
+             lock = p.target == VaryTarget::Lock;
+  for (InspectorField& f : fields) {
+    const std::string& l = f.label;
+    if (l == "Mode")
+      f.help = p.mode == VaryMode::Random ? "Random: each note's setting moves up or down by a random amount. Y rolls again."
+               : p.mode == VaryMode::Ramp ? "Ramp: the setting changes steadily from the first note to the last, by where they fall in time."
+                                          : "Humanize: the timing drifts a little early or late, as a player's does. Y rolls again.";
+    else if (l == "Setting")
+      f.help = p.target == VaryTarget::Velocity      ? "What to change: how hard each note is played."
+               : p.target == VaryTarget::Probability ? "What to change: how likely each note is to play."
+               : timing ? "What to change: when each note starts. Lengths stay the same."
+               : pitch  ? "What to change: each note's pitch. Notes stay on the scale, and chords move together."
+                        : "What to change: a sound setting, per note. Notes that don't have it locked get a lock.";
+    else if (l == "Scale")
+      f.help = "Notes land only on this scale's notes. It starts on the song's scale; Chromatic allows any note.";
+    else if (l == "Key")
+      f.help = "The scale's key. It starts on the song's key.";
+    else if (l == "Amount")
+      f.help = timing  ? "The most each note can move earlier or later."
+               : pitch ? "The most each note can move up or down, counted in notes of the scale."
+               : lock  ? "The most each note's setting can move up or down, as a share of its whole range."
+                       : "The most each note can move up or down from where it is now.";
+    else if (l == "From")
+      f.help = timing  ? "How far the first note moves: minus is earlier. The notes between move steadily towards To."
+               : pitch ? "The first note's pitch (a chord's lowest note). R + Left / Right moves by octaves."
+                       : "The first note's value. The notes between change steadily towards To.";
+    else if (l == "To")
+      f.help = timing  ? "How far the last note moves: minus is earlier."
+               : pitch ? "The last note's pitch (a chord's lowest note). R + Left / Right moves by octaves."
+                       : "The last note's value.";
+    else if (l == "Timing")
+      f.help = "The most the timing drifts, early or late. Notes near each other drift together.";
+    else if (l == "Lands on")
+      f.help = "Where the playing is exactly in time again: on each bar line, on each beat, or nowhere in particular.";
+    else if (l == "Velocity")
+      f.help = "How much each note's velocity varies. Off leaves it alone.";
+  }
+  const size_t n = rz_.originals.size();
+  app.open_inspector(n == 1 ? "Transform 1 note" : "Transform " + std::to_string(n) + " notes", std::move(fields));
+  App::InspectorTrial trial;
+  trial.keep = [this, &app] {
+    const bool kept = rz_.applied;
+    rz_ = Randomize();
+    if (kept) app.message("Kept: Select + B undoes it");
+  };
+  trial.cancel = [this] {
+    randomize_undo();
+    rz_ = Randomize();
+    app_.invalidate_all();
+  };
+  if (p.mode != VaryMode::Ramp)
+    trial.reroll = [this] {
+      rz_.p.seed = rz_.p.seed * 1664525u + 1013904223u;
+      randomize_apply();
+    };
+  app.set_inspector_trial(std::move(trial));
+  app.select_inspector_row(row);
 }
 
 void PianoRollView::open_clip_settings() {

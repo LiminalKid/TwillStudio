@@ -189,6 +189,12 @@ class App {
   void open_inspector(std::string title, std::vector<InspectorField> fields, std::string note = "");
   // Y while the panel just opened is up (the kit editor's: the pad plays). Cleared by open_inspector.
   void set_inspector_y(std::function<void()> f) { inspector_y_ = std::move(f); }
+  // A panel whose changes are tried out live (Randomize): A keeps them, Y rolls again (if given),
+  // and B, X or the panel closing any other way cancels. Cleared by open_inspector.
+  struct InspectorTrial {
+    std::function<void()> keep, cancel, reroll;
+  };
+  void set_inspector_trial(InspectorTrial t) { inspector_trial_ = std::move(t); }
   bool inspector_open() const { return !inspector_fields_.empty(); }
   // The audio load as the About panel shows it: "45%, peaks 71%" (peaks over the last 3 s).
   std::string load_text();
@@ -227,6 +233,7 @@ class App {
   void add_output_boost_field(std::vector<InspectorField>& fields);
   // The Battery setting, where the platform has a battery.
   void add_battery_field(std::vector<InspectorField>& fields);
+  void add_sound_output_field(std::vector<InspectorField>& fields);  // where the system offers a choice
   void open_about();  // version, commit and build date
   // A screenshot on request, for a handheld whose screen can't be read from outside: when the file
   // kScreenshotRequest appears in the data folder, the frame on screen is saved as
@@ -374,6 +381,14 @@ class App {
   int block_frames_ = 256;
   int audio_pref_ = -1;  // the Audio buffer the user chose: 0 Low, 1 Safe, -1 not chosen
   bool open_audio();  // with the buffer the setting asks for; logs what the device gave
+  // Sound output (design §6): the outputs the platform offers, the one chosen ("" Automatic,
+  // "built-in", or an output's label, kept as setting out.device), and the id audio was opened with.
+  std::vector<Platform::AudioOutput> outputs_;
+  std::string output_id_;
+  const Platform::AudioOutput* output_for(const std::string& choice) const;
+  std::string output_choice() const { return setting("out.device"); }
+  void check_outputs();  // each frame: a device plugged in or out moves the sound if it should
+  void use_output(const std::string& choice);
   void load_settings();
   bool auto_names_ = true;
   int boost_db_ = 0;
@@ -509,6 +524,8 @@ class App {
   std::string inspector_title_, inspector_note_;
   std::vector<InspectorField> inspector_fields_;
   std::function<void()> inspector_y_;
+  InspectorTrial inspector_trial_;
+  bool inspector_a_armed_ = false;  // A went down in a trial panel: its release keeps
   // Notes from a MIDI keyboard passed on to a MIDI Out track: where each one went, for its note off.
   struct LiveOut {
     int8_t channel = -1;

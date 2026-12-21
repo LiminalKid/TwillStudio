@@ -18,6 +18,7 @@
 
 #include "app/App.h"
 #include "app/Pointer.h"
+#include "model/Vary.h"
 
 namespace twill {
 
@@ -60,6 +61,7 @@ class PianoRollView {
   Tick scroll() const { return scroll_; }
   Tick grid_ticks() const { return snap(); }
   Tick cursor() const { return cursor_; }
+  const Note* note_under_cursor() const;
   int cursor_pitch() const { return cursor_pitch_; }
   Rect ruler_rect() const { return layout().ruler; }
 
@@ -74,12 +76,16 @@ class PianoRollView {
   int tick_x(const Layout& l, Tick t) const;
   void rebuild_rows();
   int row_of(int pitch) const;  // -1 if the pitch has no row
-  const Note* note_under_cursor() const;
   // The notes an A/B gesture acts on: the selection, if it includes the note under the cursor
   // (or there's no note under it); otherwise just the note under the cursor.
-  std::vector<uint32_t> targets();
+  // The notes an action is for: the selection, unless the cursor is on a note outside it (then that
+  // note). `selection_first`: the selection whenever there is one (the note panel and copy).
+  std::vector<uint32_t> targets(bool selection_first = false);
   int shifted_pitch(int pitch, int rows, bool octave) const;
   void keep_cursor_visible(const Layout& l);
+  // Randomize (design §7, "Randomize, Ramp and Humanize"): the selected notes changed live, from
+  // how they were when the panel opened; A keeps, B puts them back.
+  void open_randomize(uint32_t clip, std::vector<uint32_t> ids);
   void open_settings();  // X: the note panel for the selection (or the note under the cursor), else the clip's
   void audition(int pitch) { app_.audition(app_.track(), pitch); }
   void lane_input();
@@ -129,6 +135,22 @@ class PianoRollView {
   bool pressed_empty_ = false;  // a finger went down on an empty cell: its tap adds a note
   bool pressed_lane_ = false;   // the press was in the lane strip
   int key_held_ = -1, key_track_ = -1;  // a key held down with the pointer: sounding, like a MIDI key
+  // The Randomize panel's state: the notes as they were, what it does, and whether its change is
+  // in the history (as the last step, at that revision).
+  struct Randomize {
+    uint32_t clip = 0;
+    std::vector<uint32_t> ids;
+    std::vector<Note> originals;
+    std::vector<ParamId> locks;  // settings locked on any of the notes, then the track's other per-note settings
+    VaryParams p;
+    bool applied = false;
+    uint64_t revision = 0;
+  } rz_;
+  VaryContext vary_context() const;
+  void randomize_panel(int row);  // (re)builds the panel for its mode, with `row` chosen
+  void randomize_apply();
+  void randomize_undo();
+  void randomize_defaults();  // Amount, From and To for the mode and setting
 };
 
 }  // namespace twill

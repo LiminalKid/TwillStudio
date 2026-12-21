@@ -33,6 +33,9 @@ class Sdl2Platform : public Platform {
   bool audio_open(int preferred_rate, int preferred_block, AudioCallback cb, void* user) override;
   AudioInfo audio_info() const override { return audio_info_; }
   void audio_close() override;
+  std::vector<AudioOutput> audio_outputs() override;
+  bool audio_outputs_changed() override;
+  void set_audio_output(const std::string& id) override { output_id_ = id; }
   bool capture_available() override;
   std::vector<std::string> capture_devices() override;
   bool capture_open(const std::string& device, CaptureInfo& info, std::string& error) override;
@@ -112,6 +115,15 @@ class Sdl2Platform : public Platform {
   static void sdl_audio_callback(void* user, Uint8* stream, int len);
   static void sdl_capture_callback(void* user, Uint8* stream, int len);
   std::string alsa_plughw_for(const std::string& listed) const;
+  // Sound outputs (design §6, "Sound output"): on a Linux handheld, PipeWire's sinks (named to it
+  // by node, so only Twill's stream moves) or, without PipeWire, the ALSA cards themselves.
+  std::vector<AudioOutput> list_outputs() const;
+  std::string output_id_;  // for the next audio_open; "" the default
+  std::vector<AudioOutput> outputs_;
+  bool outputs_listed_ = false;
+  std::string cards_seen_;  // /proc/asound/cards, last read
+  uint64_t outputs_checked_us_ = 0;
+  int outputs_retries_ = 0;  // after the cards change, looks again for a few seconds (PipeWire lags)
   SDL_AudioDeviceID open_capture_device(const std::string& device, const SDL_AudioSpec& want, SDL_AudioSpec& have,
                                         int allow, std::string* used) const;
   void open_controller(int device_index);

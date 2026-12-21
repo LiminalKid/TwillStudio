@@ -943,6 +943,36 @@ only, −12 to +36 dB. Input, channel and
   reading up to 0.5% faster or slower (the two devices' clocks drift apart). On macOS the first recording may ask for microphone
   access (for Terminal when run from it). Settings are `rec.*` lines in `settings.txt`.
 
+### Sound output (2026-12-20)
+
+On a handheld, Settings → Sound output says where Twill plays: **Auto** (the default), **Built-in**
+(the handheld's own speaker and headphone jack), or an output by name. Auto plays through a USB
+adapter or interface whenever one is plugged in, and the built-in output otherwise. A chosen output
+that's unplugged plays through what Auto would, and comes back when it's plugged in again. Only
+Twill's sound moves: the system's own output setting is left alone. The choice is the setting
+`out.device` ("" Auto, "built-in", or the output's name). No row where the system offers no choice
+(desktops, the browser, sndstation, whose own settings choose).
+
+Why: on the Brick Pro's KNULLI beta, choosing the USB adapter in KNULLI's menu didn't always stick
+(the default stayed on the built-in codec), and on NextUI a USB adapter didn't play at all.
+
+How (Sdl2Platform, Linux handhelds with SDL's ALSA driver):
+- With PipeWire (KNULLI): the outputs are its sinks, listed with `pactl list sinks` (USB if
+  `device.bus` is usb; the first other ALSA sink is the built-in one). One is opened through the
+  PipeWire ALSA plugin with the sink as the target, `pipewire:NODE="<node name>"` (PLAYBACK_NODE in older
+  PipeWire, whose ALSA config names it so), given to SDL as AUDIODEV. Without pactl there's no row.
+- Without PipeWire (NextUI, the stock TrimUI system): the kernel's cards. The built-in one is the
+  first that isn't USB and opens as the playback device /etc/asound.conf makes the default (TrimUI's
+  `Playback`: the codec's dmix with the software volume the volume buttons set). Not ALSA's `default`
+  itself: NextUI's audiomon points that at a USB card while one is plugged in, in an .asoundrc in its
+  home folder (.userdata/tg5040). Others open as
+  `plughw:CARD=<id>,DEV=<n>`.
+- Plugging in or out: /proc/asound/cards is read once a second; when it changes, the outputs are
+  listed again, a second apart for five seconds (PipeWire adds its sink a moment after the card).
+  If the output Twill should use changed, the sound is closed and opened again there, and the hint
+  bar says "Sound: <name>".
+- An output that won't open falls back to the system's default (logged).
+
 ## 7. Interface
 
 ### Drawing: native resolution, not a pixel-art canvas
@@ -1142,7 +1172,7 @@ when built with uncommitted changes), build date, audio and screen. `cmake/versi
 | X on a note: Start, Length | move or resize by an eighth of the grid (R: a whole step); "Snap to grid" puts the selected notes back on it, and the clip panel's "Snap all notes to grid" does the whole clip |
 | Select + Y / Select + R | copy the selected notes (or the one under the cursor) / paste them at the cursor, keeping pitches and spacing; also Copy and Cut in the note panel and "Paste at cursor" in the clip panel. In the arrangement: copy the selected clips (or the one under the cursor) / paste independent copies at the cursor, keeping their tracks and bars relative to the first copied clip, replacing clips in the way and leaving the pasted ones selected (copies of one linked clip stay linked to each other; tracks past the last are left out) |
 | Y held + d-pad | extend a selection rectangle; then A/B act on all selected notes |
-| X | open the inspector for the selection (velocity, probability, glide, parameter locks) |
+| X | open the inspector for the selection, whenever there is one (velocity, probability, glide, parameter locks); else for the note under the cursor |
 | L / R held + d-pad | in the roll: the grid (left/right; the view zooms with it, and a message names the new grid) and scroll by page (up/down); in the arrangement: zoom |
 | L2 / R2, or Select + left/right | switch view: arrangement, piano roll, instrument, mixer |
 | Select + up/down | in the roll: between the notes and the lane strip; in the sound view: previous / next track |
@@ -1159,6 +1189,10 @@ and record into the clip, quantized or not.
 - **A and B act on the selection** when the note under the cursor is part of it (or there's no note
   under the cursor); otherwise on just the note under the cursor. Each held gesture (a whole resize
   or move) is one undo step.
+- **X and copy act on the selection whenever there is one**, wherever the cursor is; the cursor's
+  note only when nothing is selected. (Changed 2026-12-20: with the cursor left on a note just taken
+  out of the selection, X opened that one note's panel, and its edits went to the one note meant to
+  be left out.) The panel's title says which: "11 selected notes", or "Note C3".
 - **B deletes on release**, and only if the d-pad wasn't used while it was held; B + d-pad moves.
 - **Y alone** toggles the note under the cursor in the selection (or clears the selection on an
   empty cell); Y + d-pad selects a rectangle.
@@ -1253,6 +1287,80 @@ the wash hardly shows over clips, so the clips turning dark is what shows the se
   no snapshot) and counts the ticks it has played since play; each frame the app compares that, as
   heard (less the output latency), with the master's beats and nudges the tempo up to 3% to close
   the gap, so it stays in phase rather than only near the tempo. The top bar shows "Ext 123.4 BPM".
+
+### Transform: Randomize, Ramp and Humanize (designed and built 2026-12-20)
+
+One row in the piano roll's note panel (X, with notes selected), **Transform...**, opening a small
+panel ("Transform 12 notes") whose first row, **Mode**, is Random, Ramp or Humanize; the rows below
+it are that mode's. (First called Randomize..., but Ramp isn't random; Transform is what other
+music software calls this kind of tool. "Vary notes..." said nothing, and three rows crowded the
+note panel.) The same rules are meant for Ursa Major's piano roll, in its own interface.
+
+**Common to all three**
+- They work on the selected notes. Notes that start together (a chord) are treated as one: they get
+  the same timing change, and Ramp gives them the same value.
+- Built as one panel with a Mode row; it may be split into three panels later if it feels
+  cumbersome (the user's call), which the code allows: each mode's rows are built on their own,
+  and the rules are in src/model/Vary.cpp, apart from the interface.
+- The panel's changes are live: the notes change, and sound, as its rows are adjusted. Y rolls new
+  random values (Random and Humanize), A keeps the result as one undoable edit (on A's release, and
+  only if nothing else was pressed while it was down: A held with Left / Right, a habit from the roll,
+just changes the value), B (or X, or the
+  panel closing any other way) puts every note back as it was. The hint bar says A keep, Y roll
+  again, B cancel. While trying, each change replaces the last in the undo history, so keeping
+  leaves one step and cancelling none. Each
+  change starts again from the notes as they were when the panel opened, so adjusting never
+  compounds; opening the panel again and applying again does.
+- **Setting** (Random and Ramp): Velocity (first), Probability, Timing, Pitch, then each setting that is
+  locked on at least one selected note, then the track's other per-note settings (the ones the
+  note panel can lock). Choosing one adds the lock to the selected notes that lack it, starting from the track's own value; a note with no room for another lock
+  (4) is left alone, and the panel says how many were.
+- Every row has a sentence along the panel's bottom saying what it does, written for the mode and
+  setting chosen (Amount for Timing says earlier or later; for Pitch, notes of the scale). Each fits
+  in three lines.
+- **Pitch** has two rows of its own under Setting: **Scale** and, unless it's Chromatic, **Key**.
+  They start on the song's key and scale (the piano roll's scale mode) and change only this panel's
+  result. Pitches land on the scale's notes and stay within 0 to 127. A chord moves as one, by the
+  same number of the scale's notes, so its shape in the scale is kept. A note outside the scale
+  counts the scale's next note, up or down, as its first step. Humanize leaves pitch alone.
+- Timing amounts are shown in milliseconds at the song's tempo and kept in ticks. A note moves as a
+  whole (its length is kept) and never before the clip's start.
+
+**Random**
+- Each note's value moves up or down by a random amount, up to **Amount**, from where it is now, so
+  accents survive. Velocity: Amount 1 to 64 (default ±10), kept within 1 to 127. Probability: ±1 to
+  ±50%. A locked setting: ±1 to ±50% of its range. Timing: ±1 to ±50 ms (default ±8), each note on
+  its own (plain jitter; Humanize is the drifting kind). Pitch: ±1 to ±24 notes of the scale
+  (default ±2), each moment (a chord as one) on its own.
+- The random amounts are spread evenly over ±Amount.
+
+**Ramp**
+- **From** and **To**: the first selected note gets From, the last gets To, and the notes between
+  get values in proportion to *where they are in time*, not their order, so the ramp rises evenly
+  however the notes bunch up. From and To start at the first and last notes' current values.
+- Timing: From and To are offsets from where the notes are (−50 to +50 ms), for a gradual drag or
+  rush across the selection.
+- Pitch: From and To are notes ("C3"), stepped by the scale's notes (R: by octaves), starting at
+  the first and last moments' lowest notes. Each moment's lowest note goes to the scale's note
+  nearest the line (the lower of two), and the rest of a chord moves with it.
+
+**Humanize** (timing, and optionally velocity)
+- **Timing**: the most the timing may drift, ±1 to ±50 ms (default ±10).
+- **Lands on**: Each bar (default), Each beat or Anywhere: where the playing lands exactly on the
+  grid (the "anchor" below).
+- **Velocity**: ±1 to ±32, or Off (default ±6), varied as Random does.
+- How the timing drifts: in time order, each note's drift is the previous one's plus a small random
+  step (about a third of Amount at most), kept within ±Amount, so neighbouring notes move together
+  (a stretch that drags, then one that rushes) instead of each jittering on its own. The drift is
+  then scaled by how far the note is from the anchors: zero at an anchor (a note on the bar line
+  lands exactly on it), largest halfway between two (a sine over the span between anchors). With
+  Anywhere it isn't scaled.
+
+**Later**
+- Accent: favour notes on the beat (louder, and tighter in time) in Random and Humanize.
+- A shaped Ramp (a curve, not only a straight line).
+- On handhelds with analog sticks, live nudging of the chosen note's velocity or timing, as an
+  extra only: most of the handhelds Twill runs on have none.
 
 ### The pointer (2026-11-26)
 
