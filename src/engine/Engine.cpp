@@ -462,6 +462,11 @@ bool Engine::start_sampler(Voice& v, const SnapTrack& t, const Note& n, int zone
       }
       la = a, lb = b;  // a loop, if on, stays inside the slice
       semitones = sm.transpose + sm.fine;
+      if (size_t(i) < sm.slice_sends.size()) {  // the slice's own sends
+        v.send_add[0] = sm.slice_sends[size_t(i)].chorus;
+        v.send_add[1] = sm.slice_sends[size_t(i)].delay;
+        v.send_add[2] = sm.slice_sends[size_t(i)].reverb;
+      }
       break;
     }
     case SamplerMode::Kit: {
@@ -1572,6 +1577,10 @@ void Engine::render_block(float* out, int frames) {
         z = (v.track << 20) | t.zones[size_t(v.zone)].index;
       else if (t.sampler.mode == SamplerMode::Kit && pad >= 0 && pad < kKitSlots)
         z = (v.track << 20) | pad;
+      else if (t.sampler.mode == SamplerMode::Slice) {
+        const int slice = int(v.note.pitch) - t.sampler.root;
+        if (slice >= 0 && slice < kMaxSlices) z = (v.track << 20) | slice;
+      }
     }
     voice_zones_[i].store(z, std::memory_order_relaxed);
   }

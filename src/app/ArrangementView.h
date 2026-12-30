@@ -26,6 +26,8 @@
 //                      delete); the track's settings; on an empty bar, a menu (new, paste, main menu)
 //   wheel, two fingers scroll (Shift + wheel: along the bars); a pinch zooms
 #pragma once
+
+#include <functional>
 #include <vector>
 
 #include "app/App.h"
@@ -61,6 +63,14 @@ class ArrangementView {
   int scroll_bar() const { return scroll_bar_; }
   int bars_per_cell() const { return bars_per_cell_; }
 
+  // MIDI files (design §6, "Importing MIDI files"). A list of the files (and folders) in `dir`,
+  // under midi/; choosing a file calls `pick` with its path, and closes the list if that's true.
+  void open_midi_list(const std::string& dir, std::function<bool(const std::string&)> pick);
+  // A clip's notes replaced by a MIDI file's (the loop grows to fit it), or written to a new file
+  // in midi/Exported. Both say what happened in a message.
+  void open_replace_from_midi(int track, uint32_t clip_id);
+  bool export_clip_midi(int track, uint32_t clip_id);
+
  private:
   Tick bar_ticks() const;  // the song's bar, in ticks
   struct Layout {
@@ -93,6 +103,10 @@ class ArrangementView {
   void open_clip_menu(int track, Tick start);
   void unlink_at_cursor();  // L + Y
   void open_bar_menu(int track, int bar);
+  // A MIDI file's notes made ready for the track (drum notes onto pads; at most 64 bars), with
+  // the loop length to hold them, whole bars. False, with a message shown, if there are none.
+  bool midi_notes_for_track(int track, const std::string& path, std::vector<Note>& notes, Tick& length, std::string& summary);
+  bool import_midi(int track, int bar, const std::string& path);  // into a new clip at the bar
 
   App& app_;
   int cursor_bar_ = 0;  // -1: the track header column

@@ -20,7 +20,13 @@ using namespace wave_edit;
 namespace {
 
 constexpr int kMinGap = kRate / 500;   // 2 ms: the least a slice can be
-constexpr int kMaxSlices = 64;
+
+std::string percent_or_off(float v) {
+  if (v <= 0) return "Off";
+  char b[16];
+  std::snprintf(b, sizeof b, "%.0f%%", v * 100);
+  return b;
+}
 
 }  // namespace
 
@@ -74,6 +80,8 @@ void InstrumentView::open_slices() {
     return;
   }
   slices_open_ = true;
+  slice_sounding_.clear();
+  slice_tabs_rect_ = Rect{};
   saved_slices_sel_ = sel_;
   slice_moving_ = slice_a_down_ = false;
   drag_slice_ = -1;
@@ -102,6 +110,15 @@ void InstrumentView::slices_tick() {
       !edit_sample_ || app_.load_sample(t.sampler.sample) != edit_sample_) {
     close_slices();
     return;
+  }
+  // The slices sounding (the song playing them, or Y): lit in the tab row, redrawn when they change.
+  std::vector<int> now;
+  app_.engine().sounding_zones(app_.track(), now);
+  std::sort(now.begin(), now.end());
+  now.erase(std::unique(now.begin(), now.end()), now.end());
+  if (now != slice_sounding_) {
+    slice_sounding_ = std::move(now);
+    app_.invalidate(slice_tabs_rect_.empty() ? app_.content_rect() : slice_tabs_rect_);
   }
   if (slice_play_us_ && app_.platform().micros() < slice_play_us_ + uint64_t(slice_play_to_ - slice_play_from_) * 1000000 / kRate + 50000)
     app_.invalidate(edit_wave_);
@@ -160,7 +177,13 @@ void InstrumentView::split_slice(int i, int at_frame) {
   std::vector<float> cuts = cuts_by_hand();
   const float c = frac_of(at, s.frames);
   cuts.insert(std::upper_bound(cuts.begin(), cuts.end(), c), c);
-  change_track([cuts](Track& tr) { tr.sampler.slice_cuts = cuts; });
+  change_track([cuts, i](Track& tr) {
+    tr.sampler.slice_cuts = cuts;
+    // Both halves keep the slice's sends; the slices after it move up one.
+    std::vector<SamplerSettings::SliceSends>& s = tr.sampler.slice_sends;
+    if (size_t(i) < s.size()) s.insert(s.begin() + i + 1, s[size_t(i)]);
+    if (s.size() > size_t(kMaxSlices)) s.resize(size_t(kMaxSlices));
+  });
   slice_sel_ = i + 1;
   show_slice(slice_sel_);
 }
@@ -172,7 +195,12 @@ void InstrumentView::join_slice(int i) {
   if (size_t(i - 1) >= cuts.size()) return;
   cuts.erase(cuts.begin() + (i - 1));
   // The last cut going leaves one slice: the slicing goes back to Equal, at the Slices setting.
-  change_track([cuts](Track& tr) { tr.sampler.slice_cuts = cuts; });
+  // The joined slice keeps the earlier one's sends; the slices after it move down one.
+  change_track([cuts, i](Track& tr) {
+    tr.sampler.slice_cuts = cuts;
+    std::vector<SamplerSettings::SliceSends>& s = tr.sampler.slice_sends;
+    if (size_t(i) < s.size()) s.erase(s.begin() + i);
+  });
   slice_sel_ = i - 1;
 }
 
@@ -183,6 +211,7 @@ void InstrumentView::play_slice(int i) {
   slice_play_from_ = pts[size_t(i)];
   slice_play_to_ = pts[size_t(i + 1)];
   slice_play_us_ = app_.platform().micros();
+  ++slice_plays_;
   const float secs = float(slice_play_to_ - slice_play_from_) / kRate;
   app_.engine().audition(app_.track(), uint8_t(std::max(0, std::min(127, t.sampler.root + i))), secs + 0.05f);
 }
@@ -252,6 +281,7 @@ void InstrumentView::slices_panel() {
                       app_.close_inspector();
                       app_.invalidate(app_.content_rect());
                     }});
+  fields.back().help = "Makes this slice and the one before it a single slice.";
   fields.push_back({"Slicing mode",
                     [this] {
                       const SamplerSettings& sm = app_.project().tracks[size_t(app_.track())].sampler;
@@ -263,6 +293,7 @@ void InstrumentView::slices_panel() {
                       slice_sel_ = std::max(0, std::min(n - 1, slice_sel_));
                       app_.invalidate(app_.content_rect());
                     }});
+  fields.back().help = "Equal cuts the region into equal slices, At transients where sounds begin, By hand where you put them.";
   fields.push_back({"Slices",
                     [this] {
                       const SamplerSettings& sm = app_.project().tracks[size_t(app_.track())].sampler;
@@ -276,7 +307,30 @@ void InstrumentView::slices_panel() {
                       change_track([v](Track& tr) { tr.sampler.slices = v; });
                       app_.invalidate(app_.content_rect());
                     }});
+  fields.back().help = "How many slices. By hand, the cuts you make decide it.";
+  using Sends = SamplerSettings::SliceSends;
+  struct Send {
+    const char* label;
+    float Sends::*member;
+  };
+  for (Send s : {Send{"Reverb", &Sends::reverb}, Send{"Delay", &Sends::delay}, Send{"Chorus", &Sends::chorus}}) {
+    InspectorField f{s.label,
+                     [this, s] {
+                       const SamplerSettings& sm = app_.project().tracks[size_t(app_.track())].sampler;
+                       return percent_or_off(sm.slice_send(slice_sel_).*(s.member));
+                     },
+                     [this, s](int step, bool coarse) {
+                       const int k = slice_sel_;
+                       change_track([&](Track& tr) {
+                         float& v = tr.sampler.slice_send_ref(k).*(s.member);
+                         v = std::max(0.0f, std::min(1.0f, v + step * (coarse ? 0.1f : 0.02f)));
+                       });
+                     }};
+    f.help = "Sends this slice to the effect, on top of the track's own send.";
+    fields.push_back(f);
+  }
   app_.open_inspector("Slice " + std::to_string(i + 1), std::move(fields));
+  app_.set_inspector_y([this] { play_slice(slice_sel_); });  // Y plays it here too, to hear a send
 }
 
 std::vector<Hint> InstrumentView::slices_hints() const {
@@ -389,6 +443,14 @@ void InstrumentView::draw_slices(Canvas& c, const Rect& r) {
     if (b > a) c.fill(Rect{a, wave.y, b - a, wave.h}, col.with_alpha(40));
   }
   draw_edit_wave(c, pts.front(), pts.back(), col);
+  // The slices sounding: a band across each one's whole width in the tab row, so even a slice too
+  // narrow for its number shows when it plays.
+  slice_tabs_rect_ = Rect{wave.x, wave.y - tab_h, wave.w, tab_h};
+  for (int s : slice_sounding_) {
+    if (s < 0 || s >= n) continue;
+    const int a = std::max(wave.x, x_of_frame(pts[size_t(s)])), b = std::min(wave.right(), x_of_frame(pts[size_t(s + 1)]));
+    if (b > a) c.fill(Rect{a, wave.y - tab_h, b - a, tab_h}, th.text);  // not the chosen tab's colour
+  }
   // Markers and their tabs: the chosen slice's in the track's colour, wider.
   const int mw = std::max(2, int(app_.u(1.5f)));
   for (int i = 0; i <= n; ++i) {
@@ -404,7 +466,8 @@ void InstrumentView::draw_slices(Canvas& c, const Rect& r) {
     const int next_x = x_of_frame(pts[size_t(i + 1)]);
     if (next_x - x < tw + 2 && !chosen) continue;  // no room: the number left off
     const Rect tab{x, wave.y - tab_h, tw, tab_h};
-    c.fill(tab, chosen ? col : th.text_secondary);
+    const bool lit = std::find(slice_sounding_.begin(), slice_sounding_.end(), i) != slice_sounding_.end();
+    c.fill(tab, chosen ? col : lit ? th.text : th.text_secondary);
     c.text(fs, tab.x + app_.u(4), fs.baseline_in(tab.y, tab.h), num.c_str(), th.background, 0);
   }
   // Where a slice being played has got to.

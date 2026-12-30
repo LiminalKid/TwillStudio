@@ -1727,6 +1727,7 @@ void App::open_inspector(std::string title, std::vector<InspectorField> fields, 
   inspector_live_ = false;
   inspector_sel_ = 0;
   inspector_scroll_ = 0;
+  inspector_up_ = inspector_down_ = Rect{};
   while (inspector_sel_ + 1 < int(inspector_fields_.size()) && inspector_fields_[size_t(inspector_sel_)].heading)
     ++inspector_sel_;
   invalidate_all();
@@ -1740,6 +1741,7 @@ void App::select_inspector_row(int row) {
 
 void App::close_inspector() {
   menu_panel_ = false;
+  inspector_up_ = inspector_down_ = Rect{};
   if (inspector_fields_.empty()) return;
   // A trial panel closed without keeping: put things back.
   if (inspector_trial_.cancel) {
@@ -1795,6 +1797,17 @@ void App::handle_inspector() {
     return;
   }
   if (in.pressed_or_repeat(kUp | kDown | kLeft | kRight)) invalidate_all();
+}
+
+void App::page_inspector(int dir) {
+  // The selection a page on (the scroll follows it), not onto a heading.
+  const int n = int(inspector_fields_.size());
+  if (n == 0) return;
+  int to = std::max(0, std::min(n - 1, inspector_sel_ + dir * inspector_visible_));
+  while (to > 0 && to < n - 1 && inspector_fields_[size_t(to)].heading) to += dir;
+  if (inspector_fields_[size_t(to)].heading) to -= dir;
+  if (to >= 0 && to < n) inspector_sel_ = to;
+  invalidate_all();
 }
 
 void App::step_inspector(int dir) {
@@ -2565,7 +2578,7 @@ void App::draw_inspector(Canvas& c) {
   const Rect& r = inspector_rect_;
   const std::string title_caps = caps(inspector_title_);
   int y = draw_panel_frame(c, title_caps.c_str());
-  if (!inspector_note_.empty()) {  // just after the title, small and quiet (the right end has the scroll arrows)
+  if (!inspector_note_.empty()) {  // just after the title, small and quiet
     const Font& tf = Font::get(FontFace::CondensedBold, u(kPanelTitle));
     const Font& nf = Font::get(FontFace::CondensedSemiBold, u(kPanelText - 2));
     c.text(nf, r.x + u(12) + tf.measure(title_caps.c_str()) + u(10), r.y + int(u(24)), inspector_note_.c_str(),
@@ -2603,13 +2616,22 @@ void App::draw_inspector(Canvas& c) {
     }
   }
 
-  // Rows that don't fit scroll, keeping the selection in view. The last row shown may be cut off
-  // at the bottom, which hints at more; arrows beside the title say which way there's more.
+  // Rows that don't fit scroll, keeping the selection in view. Then the panel has a strip above
+  // its rows and one below them (always both, so the rows keep still), each with an arrow while
+  // there are more rows that way: where the eye is, not beside the title. Whole rows only.
   const int n = int(inspector_fields_.size());
-  const Rect list{r.x, y, r.w, r.bottom() - int(u(4)) - help_h - y};
+  Rect list{r.x, y, r.w, r.bottom() - int(u(4)) - help_h - y};
+  const int strip_h = int(u(14));
+  const bool scrolls = n * std::max(1, row_h) > list.h;
+  if (scrolls) {
+    list.y += strip_h;
+    list.h = std::max(row_h, (list.h - 2 * strip_h) / std::max(1, row_h) * row_h);
+  }
   inspector_list_ = list;
   inspector_row_h_ = std::max(1, row_h);
   const int visible = std::max(1, list.h / row_h);
+  inspector_visible_ = visible;
+  y = list.y;
   // A heading just above the selection comes into view with it.
   int top = inspector_sel_;
   if (top > 0 && inspector_fields_[size_t(top - 1)].heading) --top;
@@ -2617,16 +2639,15 @@ void App::draw_inspector(Canvas& c) {
   if (inspector_sel_ >= inspector_scroll_ + visible) inspector_scroll_ = inspector_sel_ - visible + 1;
   inspector_scroll_ = std::max(0, std::min(inspector_scroll_, n - visible));
   const bool more_above = inspector_scroll_ > 0, more_below = inspector_scroll_ + visible < n;
-  const int ah = int(u(5));  // arrow height
-  auto arrow = [&](int cx, int tip_y, bool up) {
-    for (int i = 0; i < ah; ++i) {
-      const int row = up ? tip_y + i : tip_y - i;
-      c.fill(Rect{cx - i, row, 2 * i + 1, 1}, theme_.text_secondary);
-    }
+  const int ah = int(u(6));  // arrow height (twice as wide)
+  auto arrow = [&](const Rect& strip, bool up) {
+    const int cx = strip.x + strip.w / 2, top = strip.y + (strip.h - ah) / 2;
+    for (int i = 0; i < ah; ++i) c.fill(Rect{cx - i, up ? top + i : top + ah - 1 - i, 2 * i + 1, 1}, theme_.text_secondary);
   };
-  const int ax = r.right() - int(u(18)), amid = r.y + int(u(17));
-  if (more_above) arrow(ax, amid - ah - int(u(1)), true);
-  if (more_below) arrow(ax, amid + ah + int(u(1)), false);
+  inspector_up_ = more_above ? Rect{list.x, list.y - strip_h, list.w, strip_h} : Rect{};
+  inspector_down_ = more_below ? Rect{list.x, list.bottom(), list.w, strip_h} : Rect{};
+  if (more_above) arrow(inspector_up_, true);
+  if (more_below) arrow(inspector_down_, false);
 
   const Rect saved = c.clip();
   c.set_clip(saved.intersect(list));

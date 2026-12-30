@@ -42,6 +42,7 @@
 #include "engine/Engine.h"
 #include "engine/PlaitsVoice.h"
 #include "engine/VoiceDsp.h"
+#include "model/MidiFile.h"
 #include "model/Multisample.h"
 #include "engine/Sample.h"
 #include "model/Edit.h"
@@ -2000,6 +2001,42 @@ void test_kit_slot_sends() {
   CHECK(q.tracks[0].sampler.kit[1].send_delay == 0 && q.tracks[0].sampler.kit[1].send_chorus == 0);
 }
 
+// A Slicer's slices have their own sends, like kit pads: slice 1 to the delay, slice 2 dry. Kept in
+// the file (to the last slice that has any).
+void test_slice_sends() {
+  auto click = std::make_shared<twill::SampleData>();
+  click->set_from_float(std::vector<float>(1920, 0.5f), 2);
+  SamplerFixture f(click);
+  twill::Track& t = f.p.tracks[0];
+  t.sampler.mode = twill::SamplerMode::Slice;
+  t.sampler.slices = 2;
+  t.tone.attack = 0;
+  f.p.mix.delay_time = 5 / 8.0f;  // 1/4: 24000 samples at 120 BPM
+  f.p.mix.delay_feedback = 0;
+  auto energy = [](const std::vector<float>& o, int from, int to) {
+    double e = 0;
+    for (int i = from; i < to; ++i) e += double(o[size_t(2 * i)]) * o[size_t(2 * i)] + double(o[size_t(2 * i + 1)]) * o[size_t(2 * i + 1)];
+    return e;
+  };
+  t.sampler.slice_send_ref(0).delay = 1;
+  f.p.clips[0].notes = {note_at(0, uint8_t(t.sampler.root), Q / 8)};
+  std::vector<float> out = f.render(1.0f);
+  CHECK_MSG(energy(out, 24000, 24500) > 1, "slice 1's echo %.4f", energy(out, 24000, 24500));
+  f.p.clips[0].notes = {note_at(0, uint8_t(t.sampler.root + 1), Q / 8)};
+  out = f.render(1.0f);
+  CHECK_MSG(energy(out, 2000, 48000) == 0, "slice 2, dry: %.6f after the hit", energy(out, 2000, 48000));
+  t.sampler.slice_send_ref(5).reverb = 0.4f;
+  t.sampler.slice_send_ref(9);  // empty entries past the last that's set aren't written
+  twill::Project q;
+  std::string err;
+  const std::vector<uint8_t> bytes = twill::save_project(f.p);
+  CHECK(twill::load_project(bytes.data(), bytes.size(), q, err));
+  const twill::SamplerSettings& qs = q.tracks[0].sampler;
+  CHECK_MSG(qs.slice_sends.size() == 6, "%zu", qs.slice_sends.size());
+  CHECK(qs.slice_send(0).delay == 1 && qs.slice_send(5).reverb == 0.4f && qs.slice_send(1).none());
+  CHECK(q.tracks[0].sampler == t.sampler);  // the trailing empty entries don't count
+}
+
 // Lanes for the effects and the master, on any track: here a second track's clip (with no notes)
 // moves the delay from 1/4 to 1/2, and the master level fades out.
 void test_effect_automation() {
@@ -3643,6 +3680,250 @@ void test_sfz_playing() {
   CHECK_MSG(heard.size() == 2, "%zu levels", heard.size());
 }
 
+// A standard MIDI file for the tests: PPQ 96; each track a list of raw event bytes (deltas included).
+std::vector<uint8_t> smf(int format, int ppq, const std::vector<std::vector<uint8_t>>& tracks) {
+  std::vector<uint8_t> b = {'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, uint8_t(format), 0, uint8_t(tracks.size()),
+                            uint8_t(ppq >> 8), uint8_t(ppq & 255)};
+  for (const auto& t : tracks) {
+    for (char ch : std::string("MTrk")) b.push_back(uint8_t(ch));
+    const uint32_t n = uint32_t(t.size());
+    for (int k = 3; k >= 0; --k) b.push_back(uint8_t(n >> (8 * k)));
+    b.insert(b.end(), t.begin(), t.end());
+  }
+  return b;
+}
+
+// Reading .mid files: both types, running status, note-on at velocity 0 as note-off, a note never
+// let go, system exclusive and meta events skipped; timing scaled to Twill's ticks.
+void test_midi_file_read() {
+  // Track 1: tempo (meta), a sysex, kick at 0 (vel 100) for 48, then running-status hat at 96
+  // ended by note-on velocity 0 at 120. Track 2: snare at 48 on channel 10, never let go; the
+  // track ends at 384 (a bar of 4/4 at PPQ 96).
+  const std::vector<uint8_t> t1 = {0, 0xFF, 0x51, 3, 0x07, 0xA1, 0x20,  0, 0xF0, 2, 0x7E, 0xF7,
+                                   0, 0x99, 36, 100, 48, 0x89, 36, 0,     48, 0x99, 42, 70, 24, 42, 0,
+                                   0, 0xFF, 0x2F, 0};
+  const std::vector<uint8_t> t2 = {48, 0x99, 38, 90, 0x82, 0x50, 0xFF, 0x2F, 0};  // 0x82 0x50 = 336
+  twill::MidiFileNotes m;
+  std::string err;
+  std::vector<uint8_t> f = smf(1, 96, {t1, t2});
+  CHECK_MSG(twill::read_midi_file(f.data(), f.size(), m, err), "%s", err.c_str());
+  CHECK_MSG(m.notes.size() == 3, "%zu notes", m.notes.size());
+  if (m.notes.size() == 3) {
+    CHECK(m.notes[0].pitch == 36 && m.notes[0].start == 0 && m.notes[0].length == 480 && m.notes[0].velocity == 100);
+    CHECK(m.notes[1].pitch == 38 && m.notes[1].start == 480 && m.notes[1].length == 3840 - 480 && m.notes[1].velocity == 90);
+    CHECK(m.notes[2].pitch == 42 && m.notes[2].start == 960 && m.notes[2].length == 240 && m.notes[2].velocity == 70);
+  }
+  CHECK_MSG(m.end == 3840, "end %d", int(m.end));
+  // Type 0, another resolution: 480 per quarter, a note at the second beat, half a beat long.
+  f = smf(0, 480, {{0x83, 0x60, 0x90, 60, 64, 0x81, 0x70, 0x80, 60, 0, 0, 0xFF, 0x2F, 0}});
+  CHECK(twill::read_midi_file(f.data(), f.size(), m, err) && m.notes.size() == 1 && m.notes[0].start == 960 &&
+        m.notes[0].length == 480 && m.notes[0].pitch == 60);
+  // What it refuses.
+  f = smf(2, 96, {{0, 0x90, 60, 64, 10, 0x80, 60, 0}});
+  CHECK(!twill::read_midi_file(f.data(), f.size(), m, err) && err.find("type 2") != std::string::npos);
+  f = smf(1, 0xE728, {{0, 0x90, 60, 64, 10, 0x80, 60, 0}});  // SMPTE timing
+  CHECK(!twill::read_midi_file(f.data(), f.size(), m, err) && err.find("SMPTE") != std::string::npos);
+  const std::vector<uint8_t> junk = {'R', 'I', 'F', 'F', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  CHECK(!twill::read_midi_file(junk.data(), junk.size(), m, err));
+  f = smf(1, 96, {{0, 0xFF, 0x2F, 0}});
+  CHECK(!twill::read_midi_file(f.data(), f.size(), m, err) && err == "No notes in this MIDI file");
+  // A file cut short mid-event still gives the notes before.
+  f = smf(0, 96, {{0, 0x90, 60, 64, 10, 0x80, 60, 0, 0, 0x90}});
+  CHECK(twill::read_midi_file(f.data(), f.size(), m, err) && m.notes.size() == 1);
+  // General MIDI drums onto the kit's pads.
+  CHECK(twill::gm_drum_pad_note(36) == 36 && twill::gm_drum_pad_note(51) == 51 && twill::gm_drum_pad_note(35) == 36 &&
+        twill::gm_drum_pad_note(57) == 49 && twill::gm_drum_pad_note(59) == 51 && twill::gm_drum_pad_note(60) == -1);
+}
+
+// Import MIDI file, from the track's panel: the midi folder's subfolders first, then its files; the
+// file a new clip after the track's last, named after it, drums on the kit's pads; one undo step.
+void test_ui_midi_import() {
+  UiDriver ui;
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Kit;
+  ui.app.history().change_track(0, t);
+  // A bar: acoustic kick (35) at 0, closed hat (42) at a quarter, a note no pad plays (60).
+  const std::vector<uint8_t> f = smf(0, 96, {{0, 0x99, 35, 100, 0, 0x99, 60, 50, 24, 0x89, 35, 0, 0, 0x89, 60, 0,
+                                              72, 0x99, 42, 80, 24, 0x89, 42, 0, 0x82, 0x08, 0xFF, 0x2F, 0}});  // ends at 384: one bar
+  ui.platform.write_file("midi/Grooves/funk 1.mid", f);
+  ui.platform.write_file("midi/a.mid", f);
+  ui.platform.write_file("midi/notes.txt", {'x'});
+  ui.step(0);
+  const size_t clips = ui.app.project().clips.size();
+  twill::Tick end = 0;
+  for (const twill::Placement& pl : ui.app.project().tracks[0].arrangement) end = std::max(end, pl.start + pl.length);
+  auto label = [&]() { return ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label; };
+  auto go = [&](const std::string& want) {
+    for (int k = 0; k < 30 && label() != want; ++k) ui.tap(twill::kDown);
+    CHECK_MSG(label() == want, "%s, not %s", label().c_str(), want.c_str());
+  };
+  ui.tap(twill::kLeft);  // the first track's header
+  ui.tap(twill::kX);
+  go("Import MIDI file");
+  ui.tap(twill::kA);
+  CHECK(ui.app.inspector_open() && ui.app.inspector_fields().size() == 2);  // the folder, then a.mid; not notes.txt
+  CHECK(ui.app.inspector_fields()[0].label == "Grooves" && ui.app.inspector_fields()[1].label == "a.mid");
+  go("Grooves");
+  ui.tap(twill::kA);
+  CHECK(ui.app.inspector_fields()[0].label == "..");
+  go("funk 1.mid");
+  ui.tap(twill::kA);
+  CHECK(!ui.app.inspector_open());
+  CHECK(ui.app.project().clips.size() == clips + 1);
+  const twill::Clip& c = ui.app.project().clips.back();
+  CHECK(c.name == "funk 1" && c.length == ui.app.project().bar_ticks());
+  CHECK_MSG(c.notes.size() == 2, "%zu notes", c.notes.size());
+  if (c.notes.size() == 2) {
+    CHECK(c.notes[0].pitch == 36 && c.notes[0].start == 0 && c.notes[0].velocity == 100 && c.notes[0].length == 240);
+    CHECK(c.notes[1].pitch == 42 && c.notes[1].start == 960 && c.notes[1].velocity == 80);
+  }
+  bool placed = false;
+  for (const twill::Placement& pl : ui.app.project().tracks[0].arrangement) placed = placed || (pl.start == ui.app.project().round_up_to_bar(end));
+  CHECK(placed);
+  CHECK_MSG(ui.app.message_text() == "Imported 2 notes; 1 had no pad", "%s", ui.app.message_text().c_str());
+  ui.app.history().undo();
+  CHECK(ui.app.project().clips.size() == clips);
+}
+
+// Writing a clip as a MIDI file, and reading it back: timing to the tick, velocities, a note
+// repeated straight after itself, a note cut off at the loop's end, one past it left out.
+void test_midi_file_write() {
+  std::vector<twill::Note> in(5);
+  in[0].start = 0, in[0].length = 240, in[0].pitch = 36, in[0].velocity = 100;
+  in[1].start = 240, in[1].length = 240, in[1].pitch = 36, in[1].velocity = 1;
+  in[2].start = 517, in[2].length = 31, in[2].pitch = 60, in[2].velocity = 127;
+  in[3].start = 3000, in[3].length = 2000, in[3].pitch = 64, in[3].velocity = 90;  // cut off at 3840
+  in[4].start = 3840, in[4].length = 100, in[4].pitch = 67;                       // past the end
+  twill::MidiFileOut info;
+  info.name = "Groove";
+  info.tempo = 93;
+  info.time_sig_num = 3;
+  info.time_sig_den = 4;
+  info.length = 3840;
+  const std::vector<uint8_t> f = twill::write_midi_file(in, info);
+  twill::MidiFileNotes back;
+  std::string err;
+  CHECK_MSG(twill::read_midi_file(f.data(), f.size(), back, err), "%s", err.c_str());
+  CHECK(back.end == 3840);
+  CHECK_MSG(back.notes.size() == 4, "%zu notes", back.notes.size());
+  if (back.notes.size() == 4) {
+    for (int i = 0; i < 3; ++i)
+      CHECK_MSG(back.notes[size_t(i)].start == in[size_t(i)].start && back.notes[size_t(i)].length == in[size_t(i)].length &&
+                    back.notes[size_t(i)].pitch == in[size_t(i)].pitch && back.notes[size_t(i)].velocity == in[size_t(i)].velocity,
+                "note %d", i);
+    CHECK(back.notes[3].start == 3000 && back.notes[3].length == 840);
+  }
+  // Tempo (93 bpm: 645161 us a quarter) and 3/4, as the first events.
+  const std::vector<uint8_t> tempo = {0xFF, 0x51, 0x03, 0x09, 0xD8, 0x29}, sig = {0xFF, 0x58, 0x04, 3, 2};
+  CHECK(std::search(f.begin(), f.end(), tempo.begin(), tempo.end()) != f.end());
+  CHECK(std::search(f.begin(), f.end(), sig.begin(), sig.end()) != f.end());
+  // Drums on channel 10.
+  info.drums = true;
+  const std::vector<uint8_t> d = twill::write_midi_file(in, info);
+  CHECK(std::find(d.begin(), d.end(), uint8_t(0x99)) != d.end() && std::find(d.begin(), d.end(), uint8_t(0x90)) == d.end());
+}
+
+// Clip settings: Export MIDI file writes midi/Exported/<clip name>.mid (numbered, never
+// overwriting), which imports back the same; Replace with MIDI file swaps the notes, one undo.
+void test_ui_midi_clip_replace_export() {
+  UiDriver ui;
+  twill::Track t = ui.app.project().tracks[0];
+  t.instrument = twill::InstrumentType::Sampler;
+  t.sampler.mode = twill::SamplerMode::Kit;
+  ui.app.history().change_track(0, t);
+  const std::vector<uint8_t> one = smf(0, 96, {{0, 0x99, 35, 100, 24, 0x89, 35, 0, 72, 0x99, 42, 80, 24, 0x89, 42, 0,
+                                                0x82, 0x08, 0xFF, 0x2F, 0}});  // one bar
+  const std::vector<uint8_t> two = smf(0, 96, {{0, 0x99, 38, 70, 24, 0x89, 38, 0, 0x85, 0x48, 0xFF, 0x2F, 0}});  // a snare, two bars
+  ui.platform.write_file("midi/groove.mid", one);
+  ui.platform.write_file("midi/two bars.mid", two);
+  ui.step(0);
+  const twill::Placement pl = ui.app.project().tracks[0].arrangement.front();
+  const twill::Clip before = *ui.app.project().find_clip(pl.clip_id);
+  ui.app.open(0, pl);
+  ui.app.show(twill::App::View::PianoRoll);
+  ui.step(0);
+  auto label = [&]() { return ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label; };
+  auto go = [&](const std::string& want) {
+    for (int k = 0; k < 40 && label() != want; ++k) ui.tap(twill::kDown);
+    CHECK_MSG(label() == want, "%s, not %s", label().c_str(), want.c_str());
+  };
+
+  // Replace: the file's notes, mapped onto the pads; the loop grows to the file's two bars.
+  ui.app.roll().open_clip_settings();
+  go("Replace with MIDI file");
+  ui.tap(twill::kA);
+  go("two bars.mid");
+  ui.tap(twill::kA);
+  CHECK(!ui.app.inspector_open());
+  const twill::Clip* c = ui.app.project().find_clip(pl.clip_id);
+  CHECK(c->notes.size() == 1 && c->notes[0].pitch == 38 && c->notes[0].velocity == 70);
+  CHECK(c->length == std::max(before.length, 2 * ui.app.project().bar_ticks()));
+  CHECK_MSG(ui.app.message_text() == "Replaced with 1 note", "%s", ui.app.message_text().c_str());
+  ui.app.history().undo();
+  CHECK(*ui.app.project().find_clip(pl.clip_id) == before);
+
+  ui.app.roll().open_clip_settings();
+  go("Replace with MIDI file");
+  ui.tap(twill::kA);
+  go("groove.mid");
+  ui.tap(twill::kA);
+  twill::Clip named = *ui.app.project().find_clip(pl.clip_id);
+  named.name = "Funk: 1";
+  ui.app.history().change_clip(named);
+
+  // Export, twice: the second doesn't overwrite the first. Read back, the same notes.
+  for (const char* want : {"midi/Exported/Funk- 1.mid", "midi/Exported/Funk- 1 2.mid"}) {
+    ui.app.roll().open_clip_settings();
+    go("Export MIDI file");
+    ui.tap(twill::kA);
+    CHECK_MSG(ui.app.message_text() == std::string("Saved ") + want, "%s", ui.app.message_text().c_str());
+    std::vector<uint8_t> data;
+    CHECK_MSG(ui.platform.read_file(want, data), "%s", want);
+    twill::MidiFileNotes back;
+    std::string err;
+    CHECK(twill::read_midi_file(data.data(), data.size(), back, err));
+    const twill::Clip& now = *ui.app.project().find_clip(pl.clip_id);
+    CHECK(back.end == now.length && back.notes.size() == now.notes.size());
+    for (size_t i = 0; i < back.notes.size() && i < now.notes.size(); ++i)
+      CHECK(back.notes[i].start == now.notes[i].start && back.notes[i].length == now.notes[i].length &&
+            back.notes[i].pitch == now.notes[i].pitch && back.notes[i].velocity == now.notes[i].velocity);
+    ui.app.close_inspector();
+  }
+}
+
+// A panel longer than the screen: arrows in strips above and below its rows while there are more
+// that way (the rows whole between them); a click on one moves a page that way.
+void test_ui_panel_more_arrows() {
+  UiDriver ui;
+  ui.tap(twill::kMenu);
+  ui.step(0);
+  CHECK(ui.app.inspector_open());
+  const int n = int(ui.app.inspector_fields().size());
+  CHECK_MSG(!ui.app.inspector_more_below_rect().empty(), "the main menu (%d rows) should scroll", n);
+  CHECK(ui.app.inspector_more_above_rect().empty());
+  const twill::Rect down = ui.app.inspector_more_below_rect();
+  const int sel = ui.app.inspector_selection();
+  ui.click(down);
+  ui.step(0);
+  CHECK(ui.app.inspector_open());
+  CHECK_MSG(ui.app.inspector_selection() > sel + 1, "%d after %d", ui.app.inspector_selection(), sel);
+  CHECK(ui.app.inspector_scroll() > 0 && !ui.app.inspector_more_above_rect().empty());
+  // Every row shown is whole, between the strips.
+  const twill::Rect last = ui.app.inspector_row_rect(ui.app.inspector_scroll());
+  CHECK(!last.empty() && last.y >= ui.app.inspector_more_above_rect().bottom());
+  for (int k = 0; k < 40 && !ui.app.inspector_more_below_rect().empty(); ++k) ui.tap(twill::kDown);
+  CHECK(ui.app.inspector_more_below_rect().empty() && !ui.app.inspector_more_above_rect().empty());
+  ui.click(ui.app.inspector_more_above_rect());
+  ui.step(0);
+  CHECK(ui.app.inspector_open() && ui.app.inspector_selection() < n - 2);
+  // A short panel: no strips.
+  ui.tap(twill::kB);
+  ui.app.open_inspector("Short", {{"One", [] { return std::string("1"); }, nullptr}, {"Two", [] { return std::string("2"); }, nullptr}});
+  ui.step(0);
+  CHECK(ui.app.inspector_more_above_rect().empty() && ui.app.inspector_more_below_rect().empty());
+}
+
 void test_ui_track_settings_engine_to_sampler() {
   UiDriver ui;
   ui.tap(twill::kLeft);  // Kick's header
@@ -3853,11 +4134,47 @@ void test_ui_slices_by_hand() {
   ui.tap(twill::kA);
   CHECK(sm.slice_cuts.size() == 4 && iv.slice_selection() == 2);
   if (sm.slice_cuts.size() == 4) CHECK(sm.slice_cuts[1] > sm.slice_cuts[0] && sm.slice_cuts[1] < sm.slice_cuts[2]);
-  // X: the panel; its first row joins the slice to the one before.
+  // X: the panel. Its Reverb row sends this slice (3) to the reverb.
   ui.tap(twill::kX);
   CHECK(ui.app.inspector_open());
+  for (int k = 0; k < 10 && ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label != "Reverb"; ++k) ui.tap(twill::kDown);
+  CHECK(ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label == std::string("Reverb"));
+  ui.tap(twill::kRight, 0, 5);
+  CHECK_MSG(std::fabs(sm.slice_send(2).reverb - 0.1f) < 0.001f, "%.3f", sm.slice_send(2).reverb);
+  const int plays = iv.slice_plays();
+  ui.tap(twill::kY);  // Y plays the slice with the panel up
+  CHECK(ui.app.inspector_open() && iv.slice_plays() == plays + 1);
+  // and the editor lights it while it sounds (as it does a slice the song plays).
+  ui.audio = true;
+  bool lit = false;
+  for (int k = 0; k < 30 && !lit; ++k) {
+    ui.step(0);
+    lit = std::find(iv.slices_sounding().begin(), iv.slices_sounding().end(), 2) != iv.slices_sounding().end();
+  }
+  ui.audio = false;
+  CHECK(lit);
+  CHECK(iv.slices_sounding().size() == 1);  // only that slice
+  CHECK(sm.slice_send(1).none());
+  ui.tap(twill::kB);
+  // Split again: both halves keep it, and the slice after moves along with its own.
+  ui.tap(twill::kA);
+  CHECK(sm.slice_cuts.size() == 5 && iv.slice_selection() == 3);
+  CHECK(sm.slice_send(2).reverb > 0.09f && sm.slice_send(3).reverb > 0.09f && sm.slice_send(4).none());
+  ui.app.history().undo();
+  CHECK(sm.slice_cuts.size() == 4 && sm.slice_send(3).none());
+  ui.tap(twill::kLeft);  // back to slice 3
+  CHECK(iv.slice_selection() == 2);
+  // Its first row joins the slice to the one before, which keeps its own (no) sends.
+  ui.tap(twill::kX);
+  CHECK(ui.app.inspector_open());
+  for (int k = 0; k < 10 && ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].label != "Join to the one before"; ++k) ui.tap(twill::kUp);
   ui.tap(twill::kA);
   CHECK(sm.slice_cuts.size() == 3 && iv.slice_selection() == 1 && !ui.app.inspector_open());
+  CHECK(sm.slice_send(1).none() && sm.slice_send(2).none());
+  ui.app.history().undo();  // the join, then the reverb come back
+  CHECK(sm.slice_cuts.size() == 4 && sm.slice_send(2).reverb > 0.09f);
+  ui.app.history().redo();
+  CHECK(sm.slice_cuts.size() == 3);
   // Zooming leaves the slices alone; B goes back to the Sound page.
   ui.tap(twill::kUp, 0, 4);
   ui.tap(twill::kDown, 0, 2);
@@ -7710,6 +8027,12 @@ int main(int argc, char** argv) {
       {"automation_lane", test_automation_lane},
       {"send_effects", test_send_effects},
       {"kit_slot_sends", test_kit_slot_sends},
+      {"slice_sends", test_slice_sends},
+      {"midi_file_read", test_midi_file_read},
+      {"ui_midi_import", test_ui_midi_import},
+      {"midi_file_write", test_midi_file_write},
+      {"ui_midi_clip_replace_export", test_ui_midi_clip_replace_export},
+      {"ui_panel_more_arrows", test_ui_panel_more_arrows},
       {"reverb_types", test_reverb_types},
       {"delay_width", test_delay_width},
       {"worker_threads_same_output", test_worker_threads_same_output},

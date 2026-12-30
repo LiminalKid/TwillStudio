@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "app/ArrangementView.h"
 #include "app/PianoKeys.h"
 
 namespace twill {
@@ -878,6 +879,11 @@ void PianoRollView::open_clip_settings() {
                       app.close_inspector();
                       select_all();
                     }});
+  fields.push_back({"Replace with MIDI file", [] { return std::string("press A"); }, nullptr,
+                    [&app, cid] { app.arrangement().open_replace_from_midi(app.track(), cid); }});
+  fields.back().opens = true;
+  fields.push_back({"Export MIDI file", [] { return std::string("press A"); }, nullptr,
+                    [&app, cid] { app.arrangement().export_clip_midi(app.track(), cid); }});
   fields.push_back({"Snap all notes to grid", [] { return std::string("press A"); }, nullptr,
                     [this, &app, cid] {
                       const Clip* c = app.project().find_clip(cid);

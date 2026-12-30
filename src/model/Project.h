@@ -268,6 +268,8 @@ struct KitSlot {
   }
 };
 
+constexpr int kMaxSlices = 64;  // a Slicer's slices, at most
+
 struct SamplerSettings {
   SamplerMode mode = SamplerMode::Single;
   std::string sample;
@@ -284,6 +286,17 @@ struct SamplerSettings {
   // Slices placed by hand: where slices 2, 3... begin, as fractions of the sample, in order, all
   // between start and end (version 16). Empty: Equal or At transients, as slice_transients says.
   std::vector<float> slice_cuts;
+  // Each slice's own sends, 0-1, added to the track's for that slice's voices (track chunk version
+  // 22): one hit of a break to the reverb, say. By slice number; slices past the end have none.
+  // Splitting a slice by hand gives both halves its sends; joining keeps the earlier one's.
+  struct SliceSends {
+    float chorus = 0, delay = 0, reverb = 0;
+    bool operator==(const SliceSends& o) const { return chorus == o.chorus && delay == o.delay && reverb == o.reverb; }
+    bool none() const { return chorus <= 0 && delay <= 0 && reverb <= 0; }
+  };
+  std::vector<SliceSends> slice_sends;  // at most kMaxSlices
+  SliceSends slice_send(int i) const { return i >= 0 && size_t(i) < slice_sends.size() ? slice_sends[size_t(i)] : SliceSends{}; }
+  SliceSends& slice_send_ref(int i);  // grows the list to reach slice i
   KitSlot kit[kKitSlots];
   std::string preset;  // Multi: the preset file, as `sample` is named (track chunk version 10)
   bool operator==(const SamplerSettings& o) const;

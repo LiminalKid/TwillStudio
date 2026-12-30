@@ -402,8 +402,19 @@ plus 4 **modulator** slots.
     when A goes up. With R held too, ten pixels a step. Slice 1's start is Start. A slice is 2 ms at least.
   - A (tap): split it at its strongest hit (an onset at least 20 ms from its ends), else its middle;
     the second half is chosen. 64 slices at most.
-  - Y plays it; X opens its panel (Join to the one before, Slice, Slices); B goes back. The hint bar
+  - Y plays it (also with its panel up); X opens its panel (Join to the one before, Slicing mode, Slices, Reverb, Delay,
+    Chorus); B goes back. The hint bar
     leaves out Sel+X here (X is the slice's panel) and puts Y listen and X slice settings first.
+  - *As built (2026-12-30, after 0.11.0):* **each slice has its own sends**, Reverb, Delay and Chorus
+    (0-100%), added to the track's (capped at 100%) for that slice's voices, as kit pads' are: one
+    hit of a break to the reverb. Kept by slice number in every slicing mode (track chunk version 22,
+    written up to the last slice that has any), so in the track, songs and sound presets. Splitting a
+    slice gives both halves its sends and moves the later slices' along; joining keeps the earlier
+    slice's. Changing the slice count or mode leaves them by number. Not automatable or modulated.
+  - *As built (2026-12-30):* **the slices sounding are lit** in the tab row, the song's or Y's: a
+    band across each one's whole width (and its tab, if it has one) in the text colour, so a slice
+    too narrow for its number still shows. From Engine::sounding_zones, as kit pads; only that row
+    is redrawn, when the set changes.
   - Every cut snaps to the nearest zero crossing within a millisecond (past its old place, in the
     direction it moved, so a step never snaps back). No setting.
   - Pointer: a click picks a slice (and plays it), a drag on a marker moves it, a drag elsewhere
@@ -942,6 +953,57 @@ only, −12 to +36 dB. Input, channel and
   ring of its own from the input's thread straight to the output's, kept about 1.5 blocks full by
   reading up to 0.5% faster or slower (the two devices' clocks drift apart). On macOS the first recording may ask for microphone
   access (for Terminal when run from it). Settings are `rec.*` lines in `settings.txt`.
+
+### Panels: arrows where there's more (2026-12-30)
+
+A panel too long for the screen showed small arrows beside its title, easy to miss, especially at
+the bottom of a long list. Now such a panel has a strip above its rows and one below them (just
+above the help band), and each strip shows an arrow while there are more rows that way. Both strips
+are kept even when one is empty, so the rows don't jump. Rows are whole (a cut-off last row used to
+hint at more). Tapping or clicking an arrow moves a page that way. Panels that fit are unchanged,
+and the arrows by the title are gone.
+
+### Arrangement grid: song end and beats (2026-12-30)
+
+The arrangement marked the song's end (its last clip's end, at least one bar) with a line in the
+four-bar lines' colour, down the whole grid, so a song ending at bar 2 seemed to have a bar line
+there out of place. Now the ruler and the lanes past the end are shaded instead, as the roll shades
+past a clip's end, with no line. The faint lines within a bar, zoomed in, follow the time signature
+(three in a bar of 3/4, seven of 7/8) rather than always quartering the bar, and are left out when
+they'd be closer than 4 points.
+
+### Importing MIDI files (2026-12-30)
+
+Asked for on GitHub (a library of several hundred one- and two-bar drum grooves). **Import MIDI file**
+is in a track's panel (X on its header), where the clip goes in after the track's last one, and in
+the pointer's menu for an empty bar (right-click or long press), where it goes in at that bar. It
+lists the `midi/` folder in the data folder (made when first opened): subfolders first, then `.mid`
+and `.midi` files, by name; ".." goes back up. A picks a file:
+
+- Standard MIDI files, types 0 and 1 (`model/MidiFile.cpp`); every track and channel merged into one
+  clip. Type 2 and SMPTE timing are refused with a message.
+- Timing and velocities as in the file, scaled to Twill's 960 ticks a quarter: no quantizing.
+  Overlapping notes of one pitch pair first on, first off; a note never let go ends with its track.
+- The clip is as long as the file (its last end-of-track or note off), rounded up to whole bars of
+  the song's time signature, at most 64 bars (later notes are left out, and the message says how
+  many). It's named after the file. Placed where the next clip on the track would overlap, the
+  placement is shortened to fit; the clip keeps all its notes.
+- On a drum kit track, General MIDI drum notes go to the matching pads: the kit's 36-51 follow the
+  General MIDI layout, and 35, 52-55, 57 and 59 go to the nearest pad of their kind. Other notes are
+  left out ("Imported 14 notes; 2 had no pad"). On any other track the pitches are kept.
+- One undo step. The file's tempo, time signature and controllers are ignored.
+
+A clip's settings (X in the roll, and the pointer's clip menu in the arrangement) have two more rows:
+
+- **Replace with MIDI file**: the same list; the clip's notes become the file's, read as above. The
+  clip keeps its name and placements (every placement of a linked clip changes), and its loop grows
+  to hold the file but never shrinks. One undo step.
+- **Export MIDI file**: the clip's loop as a type 0 file in `midi/Exported/`, named after the clip
+  (characters file systems refuse become dashes; "Name 2.mid" and so on rather than overwriting).
+  960 ticks a quarter, so timing is exact; the song's tempo and time signature and the clip's name
+  first; velocities as they are; channel 10 on a drum kit track (whose pads are General MIDI notes,
+  so an exported groove imports back the same), channel 1 otherwise. Notes are cut off at the loop's
+  end. Probability, glide and parameter locks aren't written.
 
 ### Sound output (2026-12-20)
 

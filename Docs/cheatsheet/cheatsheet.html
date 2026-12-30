@@ -154,7 +154,7 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
         <dt><span class="k">B</span> · <span class="k">B</span> + <span class="k">D-pad</span></dt><dd>delete note · move notes</dd>
         <dt>…+ <span class="k">L1</span> / <span class="k">R1</span></dt><dd>fine steps / by the octave</dd>
         <dt><span class="k">Y</span> + <span class="k">D-pad</span> · <span class="k">Y</span> + <span class="k">A</span></dt><dd>select an area · select all</dd>
-        <dt><span class="k">X</span></dt><dd>note panel for the selection (velocity, probability, glide, locks, Transform) or clip panel (unlink, loop length, key, scale, lanes)</dd>
+        <dt><span class="k">X</span></dt><dd>note panel for the selection (velocity, probability, glide, locks, Transform) or clip panel (unlink, loop length, key, scale, lanes, MIDI file in or out)</dd>
         <dt><span class="k">L1</span>/<span class="k">R1</span> + <span class="k">D-pad</span></dt><dd>grid / page</dd>
         <dt>Sticks <span class="k">▲ ▼</span> · <span class="k">◀ ▶</span></dt><dd>velocity (left stick by 8, right by 1) · move in time (left by the grid, right by 2 ms)</dd>
         <dt><span class="k">Sel</span> + <span class="k">▲ ▼</span></dt><dd>between the notes and the lane</dd>
@@ -171,7 +171,7 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
         <dt><span class="k">A</span></dt><dd>browse samples, presets, kits; edit a sample, its slices, or a kit's pads</dd>
         <dt><span class="k">B</span></dt><dd>reset the setting</dd>
         <dt><span class="k">Y</span></dt><dd>listen</dd>
-        <dt><span class="k">X</span></dt><dd>track settings: name, level, pan, mute, solo</dd>
+        <dt><span class="k">X</span></dt><dd>track settings: name, level, pan, mute, solo, import a MIDI file</dd>
         <dt><span class="k">Sel</span> + <span class="k">▲ ▼</span></dt><dd>previous / next track</dd>
       </dl>
     </article>
@@ -275,7 +275,7 @@ code { font: 600 12px var(--cond); letter-spacing: 0.02em; }
             <li><code>projects/</code> songs, plus an autosave</li>
             <li><code>samples/</code> your WAVs; <code>samples/Recorded/</code> recordings</li>
             <li><code>sounds/</code> sound presets · <code>kits/</code> saved kits</li>
-            <li><code>renders/</code> WAV renders and stems</li>
+            <li><code>renders/</code> WAV renders and stems · <code>midi/</code> MIDI files</li>
           </ul>
           <p class="what" style="margin-top:4px">On KNULLI in <code>roms/ports/twill/</code>; on muOS, NextUI and TrimUI in <code>TwillStudio/</code> on the card; on sndstation in <code>~/TwillStudio/</code>.</p>
         </div>

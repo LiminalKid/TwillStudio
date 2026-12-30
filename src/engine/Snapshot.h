@@ -65,6 +65,7 @@ struct SnapSampler {
     float send_chorus = 0, send_delay = 0, send_reverb = 0;  // added to the track's
     float attack = 0;
   } kit[kKitSlots];
+  std::vector<SamplerSettings::SliceSends> slice_sends;  // SamplerSettings::slice_sends
   void set(ParamId id, float value);  // for parameter locks
 };
 

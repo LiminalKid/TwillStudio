@@ -87,6 +87,12 @@ void App::pointer_inspector(const Gesture& g) {
         close_inspector();
         return;
       }
+      // The arrows above and below the rows: a page that way.
+      if (inspector_up_.contains(g.x, g.y) || inspector_down_.contains(g.x, g.y)) {
+        tap_acted_ = false;
+        page_inspector(inspector_up_.contains(g.x, g.y) ? -1 : 1);
+        return;
+      }
       const int row = inspector_row_at(g.x, g.y);
       if (row < 0 || inspector_fields_[size_t(row)].heading) return;
       // The second of a double click whose first did the row's job (opened another panel, say): not

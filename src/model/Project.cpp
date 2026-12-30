@@ -290,11 +290,19 @@ std::string format_param(ParamId id, float v) {
   }
 }
 
+SamplerSettings::SliceSends& SamplerSettings::slice_send_ref(int i) {
+  i = std::max(0, std::min(kMaxSlices - 1, i));
+  if (slice_sends.size() <= size_t(i)) slice_sends.resize(size_t(i) + 1);
+  return slice_sends[size_t(i)];
+}
+
 bool SamplerSettings::operator==(const SamplerSettings& o) const {
   if (mode != o.mode || sample != o.sample || root != o.root || fine != o.fine || transpose != o.transpose || loop_xfade != o.loop_xfade || start != o.start ||
       end != o.end || loop != o.loop || loop_start != o.loop_start || loop_end != o.loop_end ||
       reverse != o.reverse || slices != o.slices || slice_transients != o.slice_transients || slice_cuts != o.slice_cuts || preset != o.preset)
     return false;
+  for (size_t i = 0; i < std::max(slice_sends.size(), o.slice_sends.size()); ++i)
+    if (!(slice_send(int(i)) == o.slice_send(int(i)))) return false;
   for (int i = 0; i < kKitSlots; ++i)
     if (!(kit[i] == o.kit[i])) return false;
   return true;

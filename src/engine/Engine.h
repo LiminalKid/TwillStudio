@@ -81,7 +81,8 @@ class Engine {
   uint64_t callbacks() const { return callbacks_.load(); }
   int active_voices() const { return active_voices_.load(); }
   // The multisample zones sounding on `track` now (indexes in its Multisample's zones), or for a
-  // drum kit its pads (0-15), as of the last audio callback; for the zone map and the pads. Any thread.
+  // drum kit its pads (0-15), or for a Slicer its slices (0 is slice 1), as of the last audio
+  // callback; for the zone map, the pads and the slice editor. Any thread.
   void sounding_zones(int track, std::vector<int>& out) const;
   // How many times a note took a voice that was still sounding because every voice was busy (a
   // note or tail cut off). It only goes up.

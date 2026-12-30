@@ -68,6 +68,8 @@ class InstrumentView {
   int kit_slot() const { return kit_slot_; }
   enum Mark { kMarkStart, kMarkLoopStart, kMarkLoopEnd, kMarkEnd };  // the sample editor's points
   bool slices_open() const { return slices_open_; }
+  int slice_plays() const { return slice_plays_; }
+  const std::vector<int>& slices_sounding() const { return slice_sounding_; }  // lit in the editor  // how many times a slice has been played
   bool sample_editor_open() const { return sample_open_; }
   bool editor_open() const { return slices_open_ || sample_open_ || kit_open_; }  // full screen: no Sel+X hint
   bool kit_open() const { return kit_open_; }
@@ -200,6 +202,7 @@ class InstrumentView {
   bool slice_moving_ = false;             // A held and Left/Right used: a move, one undo step
   bool slice_a_down_ = false;             // A went down in the editor (the A that opened it doesn't split)
   uint64_t slice_play_us_ = 0;
+  int slice_plays_ = 0;
   int slice_play_from_ = 0, slice_play_to_ = 0;
   int drag_slice_ = -1;                   // the pointer is moving this slice's start (-2: panning)
 
@@ -285,6 +288,8 @@ class InstrumentView {
   Rect edit_wave_, edit_overview_;        // where they were drawn, for the pointer
   std::vector<float> overview_peaks_;     // the whole sample, a peak per pixel of the strip
   int saved_slices_sel_ = 0;
+  std::vector<int> slice_sounding_;  // the slice editor: the slices sounding, as last drawn
+  Rect slice_tabs_rect_;              // and the row they're lit in, redrawn when they change
   std::vector<int> sounding_;  // the zones of this track's multisample sounding, as last drawn
 
   // Browser.

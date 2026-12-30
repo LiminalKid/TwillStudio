@@ -9,7 +9,7 @@ namespace twill {
 namespace {
 
 constexpr uint32_t kFormatVersion = 1;
-constexpr uint16_t kProjVersion = 10, kTrakVersion = 21, kClipVersion = 2;
+constexpr uint16_t kProjVersion = 10, kTrakVersion = 22, kClipVersion = 2;
 
 class Writer {
  public:
@@ -202,6 +202,14 @@ std::vector<uint8_t> save_project(const Project& p) {
     w.f32(t.sampler.loop_xfade);                              // version 18
     w.f32(t.macro.glide);                                     // version 19
     w.str(t.sound_preset);                                    // version 20
+    {                                                         // version 22: slice sends, to the last one set
+      size_t n = t.sampler.slice_sends.size();
+      while (n > 0 && t.sampler.slice_sends[n - 1].none()) --n;
+      n = std::min(n, size_t(kMaxSlices));
+      w.u8(uint8_t(n));
+      for (size_t i = 0; i < n; ++i)
+        for (float v : {t.sampler.slice_sends[i].chorus, t.sampler.slice_sends[i].delay, t.sampler.slice_sends[i].reverb}) w.f32(v);
+    }
     w.end_chunk(c);
   }
 #if TWILL_PLUGINS
@@ -481,6 +489,14 @@ bool load_project(const uint8_t* data, size_t size, Project& out, std::string& e
       if (version >= 18) t.sampler.loop_xfade = std::max(0.0f, std::min(500.0f, r.f32()));
       if (version >= 19) t.macro.glide = std::max(0.0f, std::min(1.0f, r.f32()));
       if (version >= 20) t.sound_preset = r.str();
+      if (version >= 22) {
+        const int n = r.u8();
+        for (int i = 0; i < n && r.ok(); ++i) {
+          SamplerSettings::SliceSends s;
+          for (float* v : {&s.chorus, &s.delay, &s.reverb}) *v = std::max(0.0f, std::min(1.0f, r.f32()));
+          if (i < kMaxSlices) t.sampler.slice_sends.push_back(s);
+        }
+      }
       if (version < 21 && t.macro.glide <= 0) t.macro.glide = 0.01f;  // the shortest glide then, Off now
       if (r.ok() && p.tracks.size() < size_t(kMaxTracks)) {
         if (version < 21 && t.voices == 0) old_legato.push_back(p.tracks.size());

@@ -171,6 +171,7 @@ class App {
   void open_sound_presets(int track);
   void save_sound_preset(int track);  // asks for a name, starting from the track's
   static constexpr const char* kSoundsFolder = "sounds";
+  static constexpr const char* kMidiFolder = "midi";  // MIDI files to import into clips
   static constexpr const char* kKitsFolder = "kits";
   // A track's sound, as one list: the macro oscillator's engines, then the sampler, then MIDI out.
   // "Engine" in the app means a place in this list.
@@ -209,6 +210,9 @@ class App {
   Rect tab_rect(View v) const { return tab_rects_[int(v)]; }
   Rect transport_rect() const { return transport_rect_; }
   Rect inspector_row_rect(int row) const;
+  // The arrows above and below a panel's rows when there are more that way (empty when not).
+  Rect inspector_more_above_rect() const { return inspector_up_; }
+  Rect inspector_more_below_rect() const { return inspector_down_; }
   Rect inspector_rect() const { return inspector_rect_; }
   Rect quit_item_rect(int item) const;
   const PointerTracker& pointer() const { return pointer_; }
@@ -344,6 +348,9 @@ class App {
   Rect tab_rects_[4], transport_rect_;
   Rect inspector_list_;  // where the panel's rows were drawn
   int inspector_row_h_ = 1;
+  int inspector_visible_ = 1;      // rows shown
+  Rect inspector_up_, inspector_down_;  // the "more" arrows' strips, where shown
+  void page_inspector(int dir);    // a tap on one: a page of rows that way
   enum class PanelDrag { None, Adjust, Scroll, Off } panel_drag_ = PanelDrag::Off;
   int panel_drag_row_ = -1;
   bool tap_acted_ = false;  // the last press did a row's job: its double click's second is dropped

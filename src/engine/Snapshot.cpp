@@ -97,6 +97,7 @@ std::unique_ptr<Snapshot> build_snapshot(const Project& p, int max_tracks, uint6
     st.sampler.reverse = sm.reverse;
     st.sampler.slices = sm.slices;
     st.sampler.slice_transients = sm.slice_transients;
+    st.sampler.slice_sends = sm.slice_sends;
     for (int k = 0; k < kKitSlots; ++k)
       st.sampler.kit[k] = SnapSampler::Slot{sm.kit[k].tune,        sm.kit[k].level,      sm.kit[k].pan,
                                            sm.kit[k].choke,       sm.kit[k].decay,      sm.kit[k].send_chorus,

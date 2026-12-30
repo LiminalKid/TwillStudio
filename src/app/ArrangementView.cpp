@@ -1,12 +1,15 @@
 #include "app/ArrangementView.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <map>
 
 #include "app/Paper.h"
+#include "model/MidiFile.h"
 #include "engine/PlaitsVoice.h"
 
 namespace twill {
@@ -383,6 +386,14 @@ void ArrangementView::open_track_settings(int track, int select_row) {
                       const Track& t = app.project().tracks[size_t(track)];
                       flags(t.mute, !t.solo, t.voices);
                     }});
+  // A MIDI file as a new clip after the track's last one (the bar menu, by pointer, puts it at a bar).
+  fields.push_back({"Import MIDI file", [] { return std::string("press A"); }, nullptr, [this, &app, track] {
+                      Tick end = 0;
+                      for (const Placement& pl : app.project().tracks[size_t(track)].arrangement) end = std::max(end, pl.start + pl.length);
+                      const int bar = int(app.project().round_up_to_bar(end) / bar_ticks());
+                      open_midi_list(App::kMidiFolder, [this, track, bar](const std::string& path) { return import_midi(track, bar, path); });
+                    }});
+  fields.back().opens = true;
   // Where the track sits. Left/Right moves it one place, R + Left/Right to the top or the end.
   // The panel reopens for the track at its new place, on this row.
   const int position_row = int(fields.size());
@@ -846,6 +857,11 @@ void ArrangementView::draw(Canvas& c) {
   c.text(ruler_f, content.x + app_.u(10), ruler_f.baseline_in(l.ruler.y, l.ruler.h), "ARRANGE", th.text_secondary,
          app_.u(0.6f));
   c.fill(l.ruler, th.header);
+  // Past the song's end (its last clip's, at least a bar): shaded, as the roll shades past a clip's
+  // end, in the ruler and across the lanes. A line there looked like a misplaced bar line.
+  const Tick loop_end = std::max(bar_ticks(), p.song_end());
+  const int end_x = std::max(l.grid.x, bar_x(l, double(loop_end) / bar_ticks()));
+  if (end_x < l.ruler.right()) c.fill(Rect{end_x, l.ruler.y, l.ruler.right() - end_x, l.ruler.h}, th.clip_end_shade);
   const int base = ruler_f.baseline_in(l.ruler.y, l.ruler.h);
   const int label_every = bars_per_cell_ >= 4 ? 4 : bars_per_cell_ >= 2 ? 2 : 1;
   for (int bar = scroll_bar_; bar_x(l, bar) < l.ruler.right(); ++bar) {
@@ -864,7 +880,6 @@ void ArrangementView::draw(Canvas& c) {
   const int box_t0 = std::min(y_anchor_track_, app_.track()), box_t1 = std::max(y_anchor_track_, app_.track());
 
   // Rows.
-  const Tick loop_end = std::max(bar_ticks(), p.song_end());
   for (int row = 0; ; ++row) {
     const int t = top_track_ + row;
     const int y = l.grid.y + row * l.row_h;
@@ -899,12 +914,15 @@ void ArrangementView::draw(Canvas& c) {
     c.text(small, name_x, y + int(app_.u(kEngineBaseline)), engine.c_str(), th.text_secondary, sp);
     c.hline(header.x, header.right(), y + l.row_h - 1, th.divider);
 
-    // Lane: bar lines, stronger every four bars, and beat lines when the bars are wide.
+    // Lane: bar lines, stronger every four bars, and the time signature's beats when the bars are
+    // wide (and the beats not too close together).
     c.fill(lane, th.row_white);
+    const int beats = std::max(1, p.time_sig_num);
+    const bool beat_lines = bars_per_cell_ == 1 && l.bar_w >= beats * int(app_.u(4));
     for (int bar = scroll_bar_; bar_x(l, bar) < lane.right(); ++bar) {
       const int x = bar_x(l, bar);
-      if (bars_per_cell_ == 1)
-        for (int q = 1; q < 4; ++q) c.vline(x + l.bar_w * q / 4, y, y + l.row_h, th.grid_step);
+      if (beat_lines)
+        for (int q = 1; q < beats; ++q) c.vline(x + l.bar_w * q / beats, y, y + l.row_h, th.grid_step);
       if (bars_per_cell_ == 1 || bar % 4 == 0) c.vline(x, y, y + l.row_h, bar % 4 == 0 ? th.grid_bar : th.grid_beat);
     }
     c.hline(lane.x, lane.right(), y + l.row_h - 1, th.grid_step);
@@ -958,9 +976,7 @@ void ArrangementView::draw(Canvas& c) {
     }
     c.set_clip(saved_clip);
   }
-  // Song end marker.
-  int ex = bar_x(l, double(loop_end) / bar_ticks());
-  if (ex > l.grid.x && ex < l.grid.right()) c.vline(ex, l.grid.y, l.grid.bottom(), th.grid_bar);
+  if (end_x < l.grid.right()) c.fill(Rect{end_x, l.grid.y, l.grid.right() - end_x, l.grid.h}, th.clip_end_shade);
 
   // The headers lie on the lanes like a sheet: a soft shadow over the lanes' edge.
   c.vline(l.headers.right() - 1, content.y, l.headers.bottom(), th.grid_bar);
@@ -1129,6 +1145,14 @@ void ArrangementView::open_clip_menu(int track, Tick start) {
                         app.close_inspector();
                         if (i >= 0) app.unlink_clip(track, start);
                       }});
+  {
+    const uint32_t cid = app.project().tracks[size_t(track)].arrangement[size_t(pi)].clip_id;
+    fields.push_back({"Replace with MIDI file", [] { return std::string("press A"); }, nullptr,
+                      [this, track, cid] { open_replace_from_midi(track, cid); }});
+    fields.back().opens = true;
+    fields.push_back({"Export MIDI file", [] { return std::string("press A"); }, nullptr,
+                      [this, track, cid] { export_clip_midi(track, cid); }});
+  }
   fields.push_back({"Copy", [] { return std::string("press A"); }, nullptr, [this, &app, track, start] {
                       app.close_inspector();
                       app.set_track(track);
@@ -1184,6 +1208,10 @@ void ArrangementView::open_bar_menu(int track, int bar) {
                       app.message("New clip");
                       follow_cursor();
                     }});
+  fields.push_back({"Import MIDI file", [] { return std::string("press A"); }, nullptr, [this, track, bar] {
+                      open_midi_list(App::kMidiFolder, [this, track, bar](const std::string& path) { return import_midi(track, bar, path); });
+                    }});
+  fields.back().opens = true;
   if (app.clip_clipboard().id != 0)
     fields.push_back({"Paste clip", [] { return std::string("press A"); }, nullptr, [this, &app] {
                         app.close_inspector();
@@ -1195,6 +1223,212 @@ void ArrangementView::open_bar_menu(int track, int bar) {
   char title[24];
   std::snprintf(title, sizeof title, "Bar %d", bar + 1);
   app.open_inspector(title, std::move(fields));
+}
+
+// MIDI files to import: the folder's subfolders, then its .mid files, by name.
+void ArrangementView::open_midi_list(const std::string& dir, std::function<bool(const std::string&)> pick) {
+  App& app = app_;
+  app.platform().make_dir(App::kMidiFolder);
+  std::vector<Platform::DirEntry> entries;
+  app.platform().list_dir(dir.c_str(), entries);
+  auto lower = [](std::string s) {
+    for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  auto is_mid = [&](const std::string& n) {
+    const std::string l = lower(n);
+    return (l.size() > 4 && l.compare(l.size() - 4, 4, ".mid") == 0) || (l.size() > 5 && l.compare(l.size() - 5, 5, ".midi") == 0);
+  };
+  entries.erase(std::remove_if(entries.begin(), entries.end(),
+                               [&](const Platform::DirEntry& e) { return e.name.empty() || e.name[0] == '.' || (!e.is_dir && !is_mid(e.name)); }),
+                entries.end());
+  std::sort(entries.begin(), entries.end(), [&](const Platform::DirEntry& a, const Platform::DirEntry& b) {
+    if (a.is_dir != b.is_dir) return a.is_dir;
+    return lower(a.name) < lower(b.name);
+  });
+  std::vector<InspectorField> list;
+  if (dir != App::kMidiFolder) {
+    const std::string up = dir.substr(0, dir.rfind('/'));
+    list.push_back({"..", [] { return std::string("up"); }, nullptr, [this, up, pick] { open_midi_list(up, pick); }});
+  }
+  for (const Platform::DirEntry& e : entries) {
+    const std::string path = dir + "/" + e.name;
+    if (e.is_dir) {
+      list.push_back({e.name, [] { return std::string("folder"); }, nullptr, [this, path, pick] { open_midi_list(path, pick); }});
+      list.back().opens = true;
+    } else {
+      list.push_back({e.name, [] { return std::string(""); }, nullptr, [&app, path, pick] {
+                        if (pick(path)) app.close_inspector();
+                      }});
+    }
+  }
+  if (entries.empty()) {
+    if (dir == App::kMidiFolder) {
+      app.message("Put .mid files in the midi folder first");
+      return;
+    }
+    list.push_back({"(no MIDI files here)", [] { return std::string(""); }, nullptr});
+  }
+  app.open_inspector(dir == App::kMidiFolder ? std::string("Import a MIDI file") : dir.substr(dir.rfind('/') + 1), std::move(list));
+}
+
+// The file's notes, as long as the file (to whole bars, at most 64). On a drum kit track its
+// General MIDI drum notes go to the matching pads.
+bool ArrangementView::midi_notes_for_track(int track, const std::string& path, std::vector<Note>& notes, Tick& length,
+                                           std::string& summary) {
+  App& app = app_;
+  std::vector<uint8_t> data;
+  MidiFileNotes mf;
+  std::string err;
+  if (!app.platform().read_file(path.c_str(), data)) {
+    app.message("Can't read the file");
+    return false;
+  }
+  if (!read_midi_file(data.data(), data.size(), mf, err)) {
+    app.message(err);
+    return false;
+  }
+  const Track& t = app.project().tracks[size_t(track)];
+  const bool kit = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit;
+  const Tick bt = bar_ticks(), most = 64 * bt;
+  int no_pad = 0, too_late = 0;
+  notes.clear();
+  for (Note n : mf.notes) {
+    if (kit) {
+      const int pad = gm_drum_pad_note(n.pitch);
+      if (pad < 0) {
+        ++no_pad;
+        continue;
+      }
+      n.pitch = uint8_t(pad);
+    }
+    if (n.start >= most) {
+      ++too_late;
+      continue;
+    }
+    n.length = std::min(n.length, most - n.start);
+    notes.push_back(n);
+  }
+  if (notes.empty()) {
+    app.message(kit ? "None of its notes are drums the kit has" : "No notes in this MIDI file");
+    return false;
+  }
+  Tick end = 0;
+  for (const Note& n : notes) end = std::max(end, n.start + 1);
+  end = std::max(end, std::min(mf.end, most));
+  length = std::max<Tick>(bt, std::min(most, (end + bt - 1) / bt * bt));
+  summary.clear();
+  if (no_pad) summary += "; " + std::to_string(no_pad) + " had no pad";
+  if (too_late) summary += "; " + std::to_string(too_late) + " past 64 bars left out";
+  return true;
+}
+
+// The file's notes as a new clip at the bar. Shortened to fit before the next clip on the track,
+// if there is one (the clip keeps every note; Length shows the rest).
+bool ArrangementView::import_midi(int track, int bar, const std::string& path) {
+  App& app = app_;
+  std::vector<Note> notes;
+  Tick length = 0;
+  std::string summary;
+  if (!midi_notes_for_track(track, path, notes, length, summary)) return false;
+  const Tick at = Tick(bar) * bar_ticks();
+  EditHistory& h = app.history();
+  h.begin_group();
+  const uint32_t id = h.add_clip(track, length, at);
+  if (const Clip* c = app.project().find_clip(id)) {
+    Clip clip = *c;
+    std::string name = path.substr(path.rfind('/') + 1);
+    name = name.substr(0, name.rfind('.'));
+    clip.name = name;
+    for (Note& n : notes) n.id = clip.next_note_id++;
+    clip.notes = std::move(notes);
+    clip.sort();
+    h.change_clip(clip);
+  }
+  std::vector<Placement> arr = app.project().tracks[size_t(track)].arrangement;
+  for (Placement& pl : arr)
+    if (pl.start == at)
+      for (const Placement& o : arr)
+        if (o.start > at) pl.length = std::min(pl.length, o.start - at);
+  h.set_arrangement(track, arr);
+  h.end_group();
+  const size_t got = app.project().find_clip(id) ? app.project().find_clip(id)->notes.size() : 0;
+  std::string msg = "Imported " + std::to_string(got) + (got == 1 ? " note" : " notes");
+  app.message(msg + summary);
+  follow_cursor();
+  app.invalidate_all();
+  return true;
+}
+
+// Clip settings: the clip's notes replaced by a file's, one undo. Its loop grows to hold the file
+// and never shrinks (a shorter file leaves empty bars, which Loop length can take away).
+void ArrangementView::open_replace_from_midi(int track, uint32_t clip_id) {
+  App& app = app_;
+  open_midi_list(App::kMidiFolder, [this, &app, track, clip_id](const std::string& path) {
+    const Clip* c = app.project().find_clip(clip_id);
+    if (!c || track < 0 || track >= int(app.project().tracks.size())) return false;
+    std::vector<Note> notes;
+    Tick length = 0;
+    std::string summary;
+    if (!midi_notes_for_track(track, path, notes, length, summary)) return false;
+    Clip copy = *c;
+    copy.notes = std::move(notes);
+    for (Note& n : copy.notes) n.id = copy.next_note_id++;
+    copy.length = std::max(copy.length, length);
+    copy.sort();
+    app.history().change_clip(copy);
+    const size_t n = copy.notes.size();
+    app.message("Replaced with " + std::to_string(n) + (n == 1 ? " note" : " notes") + summary);
+    app.invalidate_all();
+    return true;
+  });
+}
+
+// Clip settings: the clip as midi/Exported/<name>.mid, numbered rather than overwriting a file.
+bool ArrangementView::export_clip_midi(int track, uint32_t clip_id) {
+  App& app = app_;
+  const Project& p = app.project();
+  const Clip* c = p.find_clip(clip_id);
+  if (!c || track < 0 || track >= int(p.tracks.size())) return false;
+  if (c->notes.empty()) {
+    app.message("This clip has no notes to export");
+    return false;
+  }
+  const Track& t = p.tracks[size_t(track)];
+  MidiFileOut info;
+  info.name = !c->name.empty() ? c->name : t.name;
+  info.tempo = p.tempo;
+  info.time_sig_num = p.time_sig_num;
+  info.time_sig_den = p.time_sig_den;
+  info.drums = t.instrument == InstrumentType::Sampler && t.sampler.mode == SamplerMode::Kit;
+  info.length = c->length;
+  // A file name from the clip's name: characters file systems refuse become dashes.
+  std::string base;
+  for (char ch : info.name.empty() ? std::string("Clip") : info.name)
+    base += std::strchr("/\\:*?\"<>|", ch) || static_cast<unsigned char>(ch) < 32 ? '-' : ch;
+  while (!base.empty() && (base.back() == ' ' || base.back() == '.')) base.pop_back();
+  if (base.empty() || base[0] == '.') base = "Clip" + base;
+  const std::string dir = std::string(App::kMidiFolder) + "/Exported";
+  app.platform().make_dir(dir.c_str());
+  std::vector<Platform::DirEntry> entries;
+  app.platform().list_dir(dir.c_str(), entries);
+  auto taken = [&entries](const std::string& n) {
+    for (const Platform::DirEntry& e : entries)
+      if (e.name.size() == n.size() && std::equal(n.begin(), n.end(), e.name.begin(), [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+          }))
+        return true;
+    return false;
+  };
+  std::string name = base + ".mid";
+  for (int i = 2; taken(name); ++i) name = base + " " + std::to_string(i) + ".mid";
+  const std::string path = dir + "/" + name;
+  if (!app.platform().write_file(path.c_str(), write_midi_file(c->notes, info))) {
+    app.message("Can't write the file");
+    return false;
+  }
+  app.message("Saved " + path);
+  return true;
 }
 
 void ArrangementView::pointer(const Gesture& g) {
