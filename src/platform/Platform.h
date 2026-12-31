@@ -31,8 +31,9 @@ enum Button : uint32_t {
   kStart = 1u << 12,
   kSelect = 1u << 13,
   kMenu = 1u << 14,  // the handheld's function/hotkey button, where there is one
+  kR3 = 1u << 15,    // the right stick pressed in, where there is one
 };
-constexpr int kNumButtons = 15;
+constexpr int kNumButtons = 16;
 const char* button_name(Button b);
 
 // A mouse, a finger or a pen, where there is one (the desktop and the browser; not the handhelds):

@@ -24,6 +24,10 @@ class InputTracker {
   void update_sticks(const float* stick, uint64_t now_us);
   int stick_step(int axis) const { return stick_step_[axis]; }
   bool stick_held() const { return stick_dir_[0] || stick_dir_[1] || stick_dir_[2] || stick_dir_[3]; }
+  // How far each axis is pushed now (-1 to 1, 0 in the dead zone), one way per stick as above.
+  float stick(int axis) const { return stick_val_[axis]; }
+  // How far each axis is pushed, both ways at once (motion recording reads where the stick is).
+  float stick_raw(int axis) const { return stick_raw_[axis]; }
   uint32_t raw() const { return raw_; }  // every button down, chords and all
   // Every button down now did its job elsewhere (a plugin's screen had them): none is pressed this
   // frame, and letting one go is no release. Select and Menu stay held, as chords have them.
@@ -54,6 +58,7 @@ class InputTracker {
   uint32_t raw_ = 0, chorded_ = 0;
   uint64_t next_repeat_[kNumButtons] = {};
   int stick_dir_[4] = {}, stick_step_[4] = {};
+  float stick_val_[4] = {}, stick_raw_[4] = {};
   uint64_t stick_next_[4] = {};
   int stick_axis_[2] = {-1, -1};  // per stick: -1 centred, 0 left / right, 1 up / down
 };

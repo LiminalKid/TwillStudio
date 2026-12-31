@@ -933,7 +933,28 @@ void Engine::update_lanes(double tick) {
       break;
     }
   }
+  // Motion recording: the value being played live, over the lane's (or as a lane of its own).
+  const int32_t key = live_key_.load(std::memory_order_acquire);
+  if (key >= 0) {
+    const int ti = key >> 16;
+    const ParamId id = ParamId(key & 0xFFFF);
+    if (ti < kMaxTracks && ti < int(snap_->tracks.size())) {
+      const float v = live_value_.load(std::memory_order_relaxed);
+      int& count = lane_counts_[ti];
+      int i = 0;
+      while (i < count && lane_values_[ti][i].id != id) ++i;
+      if (i < count) lane_values_[ti][i].value = v;
+      else if (count < kMaxLanesPerClip) lane_values_[ti][count++] = LaneValue{id, v};
+    }
+  }
 }
+
+void Engine::set_live_param(int track, ParamId id, float value) {
+  live_value_.store(value, std::memory_order_relaxed);
+  live_key_.store(track < 0 ? -1 : int32_t(track << 16 | (int(id) & 0xFFFF)), std::memory_order_release);
+}
+
+void Engine::clear_live_param() { live_key_.store(-1, std::memory_order_release); }
 
 namespace {
 float lfo_value(LfoShape shape, float ph, float random) {

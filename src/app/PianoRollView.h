@@ -11,6 +11,10 @@
 //   L/R                previous / next track
 //   L/R held + d-pad   zoom (grid step) left/right; page up/down
 //
+// In the lane strip (Select + Down): Left/Right move, Up/Down change the value at the cursor (playing
+// or not), B removes a point, Y + Left/Right switch lanes; while playing, R3 held records the right
+// stick's height into the lane (motion recording).
+//
 // Zooming changes the grid step and keeps cells the same width, so the cursor always moves one
 // cell. In scale mode ("fold") only the scale's notes get rows (plus any notes already off-scale).
 #pragma once
@@ -88,7 +92,14 @@ class PianoRollView {
   void open_randomize(uint32_t clip, std::vector<uint32_t> ids);
   void open_settings();  // X: the note panel for the selection (or the note under the cursor), else the clip's
   void audition(int pitch) { app_.audition(app_.track(), pitch); }
-  void lane_input();
+  void lane_input(bool recording);  // recording: R3 is held, and Up/Down do nothing
+  // Motion recording (design §7): in the lane strip while playing, R3 held plays the lane's setting
+  // live at the right stick's height and writes it at the play position. True while recording.
+  bool motion_record();
+  void clamp_cursor();  // off the clip's end line (only the lane strip's cursor goes there)
+  bool play_tick(Tick& ct) const;  // where the play position is in the open clip, if it's in it
+  void commit_take(bool final);    // the take so far into the clip (final: thinned)
+  void end_take();
   // The pointer: the row (-1: none) and tick under a point; the note under it, and whether that's
   // near its right end (to change its length).
   int row_at(const Layout& l, int y) const;
@@ -100,6 +111,9 @@ class PianoRollView {
   void select_area(Tick t0, Tick t1, int pitch0, int pitch1, bool add);
   void draw_lane(Canvas& c, const Layout& l, const Clip& clip);
   std::string lane_name() const;
+  // What the lane strip can show, in order: Velocity, the settings the open clip has lanes for,
+  // then every other setting (Off first for the Clip panel's row).
+  std::vector<int> lane_options(bool with_off) const;
   // The lane's range, and its value at a tick when it has no points (the track's setting).
   void lane_range(float& lo, float& hi) const;
 
@@ -130,6 +144,18 @@ class PianoRollView {
   int lane_ = 0;
   bool lane_focus_ = false;
   bool lane_group_open_ = false;
+  int wiped_ = -1;  // B held in the lane strip: the points it has removed so far (-1: not held)
+  struct Take {
+    bool on = false;
+    uint32_t clip = 0;
+    int track = 0;
+    ParamId param = kParamNone;
+    float value = 0;
+    uint64_t commit_us = 0;
+    std::vector<LanePoint> base;  // the lane's points before the take
+    std::vector<std::vector<LanePoint>> runs;  // what's been written, a new run after each loop wrap
+    Tick last_tick = -1;
+  } take_;
   // A drag going on: what it does, the notes as they were when it began, and what it last applied.
   enum class Drag { None, Move, Resize, Area, Scroll, Lane, Keys } drag_ = Drag::None;
   std::vector<Note> drag_notes_;

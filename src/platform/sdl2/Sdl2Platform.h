@@ -20,6 +20,10 @@ struct PadMap {
   int a = -1, b = -1, x = -1, y = -1, l = -1, r = -1, l2 = -1, r2 = -1, select = -1, start = -1,
       menu = -1;
   int up = -1, down = -1, left = -1, right = -1;
+  int r3 = -1;  // the right stick's click
+  // The analog sticks' axes (left x, left y, right x, right y; left and up negative, as SDL has
+  // them), -1 for none.
+  int axis[4] = {-1, -1, -1, -1};
 };
 
 class Sdl2Platform : public Platform {

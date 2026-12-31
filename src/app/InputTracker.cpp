@@ -19,6 +19,7 @@ const char* button_name(Button b) {
     case kStart: return "Start";
     case kSelect: return "Select";
     case kMenu: return "Menu";
+    case kR3: return "R3";
   }
   return "?";
 }
@@ -48,6 +49,7 @@ void InputTracker::update_sticks(const float* in, uint64_t now) {
   // Each stick goes the way it's first pushed (up / down or left / right) and ignores the other way
   // until it's back in the middle, so a push for one thing doesn't also do the other.
   float stick[4] = {in[0], in[1], in[2], in[3]};
+  for (int i = 0; i < 4; ++i) stick_raw_[i] = in[i];
   for (int k = 0; k < 2; ++k) {
     float& x = stick[2 * k];
     float& y = stick[2 * k + 1];
@@ -58,6 +60,7 @@ void InputTracker::update_sticks(const float* in, uint64_t now) {
   }
   for (int i = 0; i < 4; ++i) {
     const float v = stick[i];
+    stick_val_[i] = v;
     const int dir = v > 0 ? 1 : v < 0 ? -1 : 0;
     stick_step_[i] = 0;
     // From one step every 300 ms just past the dead zone to one every 40 ms pushed all the way.

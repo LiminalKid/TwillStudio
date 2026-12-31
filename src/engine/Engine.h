@@ -69,6 +69,10 @@ class Engine {
   void locate(Tick position);
   // Plays at this tempo instead of the project's (following an external MIDI clock); 0 goes back.
   void set_tempo_override(double bpm);
+  // Motion recording (design §7, "Motion recording"): while set, a track's value for a setting is
+  // this, over any lane for it, while playing; heard from the next grid block, with no new snapshot.
+  void set_live_param(int track, ParamId id, float value);
+  void clear_live_param();
   // Ticks played since the last play(), however the song position jumped (loops, locates): for
   // keeping in step with an external clock.
   double elapsed_ticks() const { return elapsed_ticks_.load(std::memory_order_relaxed); }
@@ -311,6 +315,9 @@ class Engine {
   std::atomic<float> output_boost_{1.0f};
   const SampleData* preview_ = nullptr;
   int preview_pos_ = 0;
+  // Motion recording's live value: (track << 16 | id), or -1 for none.
+  std::atomic<int32_t> live_key_{-1};
+  std::atomic<float> live_value_{0};
   // Automation: each track's lane values at the current block (none while stopped).
   // MIDI Out notes waiting for their note off.
   struct PendingOff {

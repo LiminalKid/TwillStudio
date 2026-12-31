@@ -954,6 +954,65 @@ only, −12 to +36 dB. Input, channel and
   reading up to 0.5% faster or slower (the two devices' clocks drift apart). On macOS the first recording may ask for microphone
   access (for Terminal when run from it). Settings are `rec.*` lines in `settings.txt`.
 
+### Motion recording (2026-12-30)
+
+Asked for on r/HandheldMusic. A lane's setting is played live and written into the lane while the
+clip plays. Choose the setting in the Clip panel's Automation lane row (or with Y + Left/Right in
+the lane strip), Select + Down to the lane strip, and play: while the play position is in the open
+clip, **holding R3** (the right stick pressed in) records.
+
+- **The stick is the value:** while R3 is held, the right stick's height sets the setting directly:
+  all the way down is the bottom of its range, all the way up the top, centred the middle (stepped
+  and whole-number settings land on their steps). It's held on purpose, so a centred stick is meant.
+  Letting go of R3 ends the take. (The first version rode the value up and down from where it was,
+  faster the further a stick was pushed, and Up/Down recorded too; on the device that was hard to
+  aim, and Up/Down writing points while playing got in the way of placing them by hand. Up/Down now
+  change the point at the cursor whether playing or not, and the left stick does nothing here.)
+- The lane label shows **REC** while recording. R3 pressed when stopped says "Press Start to
+  record"; on the Velocity lane, "Choose a setting to record (Y+Left/Right)".
+- **Heard at once:** the engine has a live value for one track's setting (`Engine::set_live_param`)
+  that wins over its lane from the next grid block, without a new snapshot; it's cleared when the
+  take ends. The take goes into the clip five times a second, so the lane strip draws it as it goes.
+- **Written only while held:** the points from where R3 was pressed to where it was let go
+  replace what was there; the rest of the lane stays. Past the loop's end, a take carries on from
+  the loop's start (a run of its own). At most a point every 1/64 note, and when let go each run is
+  thinned (Douglas-Peucker) to the points more than 1.2% of the setting's range off the straight
+  line between their neighbours, so a steady sweep is two points.
+- **One undo a take.** The roll follows the play position while recording (the cursor goes with
+  it), and the message line shows the value ("Harmonics 0.62").
+- A take ends when R3 is let go, playing stops, the play position leaves the clip, a panel
+  opens, or the cursor leaves the lane strip or the roll.
+- **Switching lanes:** the Clip panel's row is called **Automation lane** (it was Lane, which said
+  little). In the lane strip, **Y + Left/Right** steps to the previous or next setting without the
+  panel, the message line naming it: Velocity, then the settings the clip already has lanes for,
+  then every other one (the panel's row has the same order, after Off). Y does nothing else there.
+- On the notes, the sticks change velocity and timing as before. Up to 8 lanes a clip. R3 is a
+  button of its own (the right stick's click on the Brick Pro under KNULLI and NextUI, game
+  controllers and sndstation; E on a keyboard); on sndstation and game controllers it was a second
+  Menu, which the left stick's click still is.
+
+### Editing a lane by hand (2026-12-31)
+
+Tried on the device after motion recording: placing points was guesswork (A did nothing), there was
+nowhere to put the closing point of a loop, and B only removed a point exactly on the cursor, which
+recorded points (every 1/64 note) never are. Now, in the lane strip on a setting's lane:
+
+- **The cursor is a cell**, one grid step wide, and every edit acts on all the points in it,
+  placed or recorded.
+- **A adds a point** at the cell's start at the value playing there, so nothing heard changes
+  until it's moved ("There's a point here" if the cell has one).
+- **Up/Down** move every point in the cell a step (a recorded wiggle keeps its shape), or add one
+  at the cell's start, a step from what plays there, if it has none. R held: bigger steps.
+- **B removes every point in the cell** ("Removed 3 points"); **held, with Left/Right**, it wipes
+  each cell it goes over, all one undo step.
+- **The clip's end line** is one more stop past the last cell. A point there shapes the ramp into
+  the loop (playing never reaches it, so it's heard only as the slope towards it); A there adds one
+  at the clip's first value, so the loop joins up. The cursor leaves the end line when the lane
+  strip loses focus or on the Velocity lane, which has no use for it. While it's there, the notes' grey
+  cursor isn't drawn (it would sit past the clip's end).
+- **L or R + Left/Right** change the grid in the lane strip too, to pick out single recorded points.
+- The Velocity lane is unchanged. The hint for recording reads "Hold right stick".
+
 ### Panels: arrows where there's more (2026-12-30)
 
 A panel too long for the screen showed small arrows beside its title, easy to miss, especially at

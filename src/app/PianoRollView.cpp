@@ -2,6 +2,7 @@
 #include "app/Paper.h"
 
 #include <algorithm>
+#include <limits>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -193,7 +194,21 @@ void PianoRollView::keep_cursor_visible(const Layout& l) {
 void PianoRollView::set_lane_focus(bool on) {
   if (on && lane_ < 0) lane_ = 0;  // show the velocity lane if none is shown
   lane_focus_ = on;
+  if (!on) clamp_cursor();  // off the clip's end line, which only the lane strip has
   app_.invalidate(app_.content_rect());
+}
+
+std::vector<int> PianoRollView::lane_options(bool with_off) const {
+  std::vector<int> out;
+  if (with_off) out.push_back(-1);
+  out.push_back(0);
+  const Clip* clip = app_.open_clip();
+  const std::vector<ParamId> all = automatable_params(app_.project().tracks[size_t(app_.track())]);
+  for (ParamId pid : all)
+    if (clip && clip->lane(pid) && !clip->lane(pid)->points.empty()) out.push_back(int(pid));
+  for (ParamId pid : all)
+    if (std::find(out.begin(), out.end(), int(pid)) == out.end()) out.push_back(int(pid));
+  return out;
 }
 
 std::string PianoRollView::lane_name() const {
@@ -211,7 +226,141 @@ void PianoRollView::lane_range(float& lo, float& hi) const {
   hi = info ? info->max : 1;
 }
 
-void PianoRollView::lane_input() {
+// --- Motion recording ------------------------------------------------------------------------
+
+bool PianoRollView::play_tick(Tick& ct) const {
+  const Placement* pl = app_.open_placement();
+  const Clip* clip = app_.open_clip();
+  if (!app_.engine().playing() || !pl || !clip || clip->length <= 0) return false;
+  const Tick pos = app_.engine().position();
+  if (pos < pl->start || pos >= pl->start + pl->length) return false;
+  ct = (pos - pl->start + pl->offset) % clip->length;
+  return true;
+}
+
+bool PianoRollView::motion_record() {
+  const InputTracker& in = app_.input();
+  Clip* clip = app_.open_clip();
+  // Only while R3 (the right stick pressed in) is held: the stick's height is the value, from the
+  // bottom of the setting's range to the top, the middle when it's centred.
+  if (!in.held(kR3) || !lane_focus_) {
+    end_take();
+    return false;
+  }
+  Tick ct = 0;
+  if (lane_ <= 0 || !clip || !play_tick(ct)) {
+    end_take();
+    if (in.pressed(kR3))
+      app_.message(lane_ <= 0 ? "Choose a setting to record (Y+Left/Right)" : "Press Start to record");
+    return false;
+  }
+  const ParamId id = ParamId(lane_);
+  const uint64_t now = app_.platform().micros();
+  if (!take_.on) {
+    const Lane* lane = clip->lane(id);
+    if (!lane && clip->lanes.size() >= size_t(kMaxLanesPerClip)) {
+      if (in.pressed(kR3)) app_.message("Up to 8 lanes per clip");
+      return true;
+    }
+    take_ = Take();
+    take_.on = true;
+    take_.clip = clip->id;
+    take_.track = app_.track();
+    take_.param = id;
+    if (lane) take_.base = lane->points;
+    take_.value = lane && !lane->points.empty() ? lane->value_at(ct) : app_.project().track_param(app_.track(), id);
+    take_.commit_us = now;
+    take_.runs.emplace_back();
+    app_.history().begin_group();
+  }
+  // The value where the stick is: stepped and whole-number settings land on their steps.
+  float lo, hi;
+  lane_range(lo, hi);
+  const float y = std::max(-1.0f, std::min(1.0f, in.stick_raw(3)));
+  float v = lo + (y + 1) * 0.5f * (hi - lo);
+  const ParamInfo* info = param_info(id);
+  const Track& tr = app_.project().tracks[size_t(take_.track)];
+  if (info && info->integer) v = std::round(v);
+  else v = step_track_param(tr, id, v, 0, false, 0.02f);
+  take_.value = std::max(lo, std::min(hi, v));
+  app_.engine().set_live_param(take_.track, id, take_.value);
+  // A point at most every 1/64 note; past the loop's end, a new run from its start.
+  if (take_.last_tick >= 0 && ct < take_.last_tick) take_.runs.emplace_back();
+  std::vector<LanePoint>& cur = take_.runs.back();
+  if (cur.empty() || ct - cur.back().tick >= kTicksPerQuarter / 16) cur.push_back(LanePoint{ct, take_.value});
+  else cur.back().value = take_.value;
+  take_.last_tick = ct;
+  if (now - take_.commit_us >= 200000) {
+    commit_take(false);
+    take_.commit_us = now;
+  }
+  // The part being written stays in view; the message line says the value.
+  cursor_ = ct / snap() * snap();
+  keep_cursor_visible(layout());
+  app_.message(lane_name() + " " + format_param(id, take_.value));
+  app_.invalidate(app_.content_rect());
+  return true;
+}
+
+namespace {
+// The points a run needs: those off the straight line between their neighbours by more than
+// `tolerance` (the line from the first point to the last, then each half: Douglas-Peucker).
+void thin_run(const std::vector<LanePoint>& in, size_t a, size_t b, float tolerance, std::vector<bool>& keep) {
+  if (b <= a + 1) return;
+  float worst = 0;
+  size_t at = a;
+  for (size_t i = a + 1; i < b; ++i) {
+    const double f = double(in[i].tick - in[a].tick) / double(std::max<Tick>(1, in[b].tick - in[a].tick));
+    const float line = float(in[a].value + (in[b].value - in[a].value) * f);
+    const float d = std::fabs(in[i].value - line);
+    if (d > worst) worst = d, at = i;
+  }
+  if (worst <= tolerance) return;
+  keep[at] = true;
+  thin_run(in, a, at, tolerance, keep);
+  thin_run(in, at, b, tolerance, keep);
+}
+}  // namespace
+
+void PianoRollView::commit_take(bool final) {
+  const Clip* clip = app_.project().find_clip(take_.clip);
+  if (!clip) return;
+  Clip copy = *clip;
+  Lane* lane = copy.lane(take_.param);
+  if (!lane) {
+    if (copy.lanes.size() >= size_t(kMaxLanesPerClip)) return;
+    copy.lanes.push_back(Lane{take_.param, {}});
+    lane = &copy.lanes.back();
+  }
+  lane->points = take_.base;
+  float lo, hi;
+  lane_range(lo, hi);
+  for (const std::vector<LanePoint>& run : take_.runs) {
+    if (run.empty()) continue;
+    // What was there between the run's ends gives way to it.
+    const Tick a = run.front().tick, b = run.back().tick;
+    lane->points.erase(std::remove_if(lane->points.begin(), lane->points.end(),
+                                      [a, b](const LanePoint& p) { return p.tick >= a && p.tick <= b; }),
+                       lane->points.end());
+    std::vector<bool> keep(run.size(), !final);
+    keep.front() = keep.back() = true;
+    if (final) thin_run(run, 0, run.size() - 1, 0.012f * (hi - lo), keep);  // just over half a fine step
+    for (size_t i = 0; i < run.size(); ++i)
+      if (keep[i]) lane->set_point(run[i].tick, run[i].value);
+  }
+  if (!(copy == *clip)) app_.history().change_clip(copy);
+}
+
+void PianoRollView::end_take() {
+  if (!take_.on) return;
+  commit_take(true);
+  app_.history().end_group();
+  app_.engine().clear_live_param();
+  take_.on = false;
+  app_.invalidate(app_.content_rect());
+}
+
+void PianoRollView::lane_input(bool recording) {
   const InputTracker& in = app_.input();
   EditHistory& h = app_.history();
   Clip* clip = app_.open_clip();
@@ -219,19 +368,27 @@ void PianoRollView::lane_input() {
   const Tick s = snap();
   const Layout l = layout();
   bool changed = false;
+  // The cursor is a cell, one grid step wide, and edits act on every point in it; one more stop
+  // past the last cell is the clip's end line, where a point shapes the ramp into the loop.
   const Tick last = std::max<Tick>(0, (clip->length - 1) / s * s);
-  if (in.pressed_or_repeat(kLeft)) cursor_ = std::max<Tick>(0, cursor_ - s), changed = true;
-  if (in.pressed_or_repeat(kRight)) cursor_ = std::min(last, cursor_ + s), changed = true;
+  const Tick end = lane_ > 0 ? clip->length : last;
+  if (in.pressed_or_repeat(kLeft)) cursor_ = cursor_ > last ? last : std::max<Tick>(0, cursor_ - s), changed = true;
+  if (in.pressed_or_repeat(kRight)) cursor_ = cursor_ >= last ? end : std::min(last, cursor_ + s), changed = true;
+  const bool moved = changed;
 
-  const int step = in.pressed_or_repeat(kUp) ? 1 : in.pressed_or_repeat(kDown) ? -1 : 0;
-  // A run of up/down presses is one undo step.
-  if ((in.pressed(kUp) || in.pressed(kDown)) && !lane_group_open_) {
+  const int step = recording ? 0 : in.pressed_or_repeat(kUp) ? 1 : in.pressed_or_repeat(kDown) ? -1 : 0;
+  // A run of up/down presses is one undo step; so is B held, wiping cell after cell.
+  if (!recording && (in.pressed(kUp) || in.pressed(kDown)) && !lane_group_open_) {
     h.begin_group();
     lane_group_open_ = true;
   }
   if (lane_group_open_ && !in.held(kUp) && !in.held(kDown)) {
     h.end_group();
     lane_group_open_ = false;
+  }
+  if (wiped_ >= 0 && !in.held(kB)) {
+    h.end_group();
+    wiped_ = -1;
   }
   const bool coarse = in.held(kR);
   if (lane_ == 0) {
@@ -244,37 +401,83 @@ void PianoRollView::lane_input() {
           h.change_note(clip->id, copy);
           changed = true;
         }
-  } else if (step || in.pressed(kB)) {
+  } else {
     const ParamId id = ParamId(lane_);
+    const Track& tr = app_.project().tracks[size_t(app_.track())];
     float lo, hi;
     lane_range(lo, hi);
-    Clip copy = *clip;
-    Lane* lane = copy.lane(id);
-    if (!lane && step) {
-      if (copy.lanes.size() >= size_t(kMaxLanesPerClip)) {
-        app_.message("Up to 8 lanes per clip");
-        return;
+    const bool at_end = cursor_ >= clip->length;
+    const Tick cell_to = at_end ? std::numeric_limits<Tick>::max() : std::min(cursor_ + s, clip->length);
+    auto in_cell = [&](const LanePoint& p) { return p.tick >= cursor_ && p.tick < cell_to; };
+    const bool wipe = in.pressed(kB) || (wiped_ >= 0 && moved);
+    const bool add = in.pressed(kA);
+    if (step || wipe || add) {
+      Clip copy = *clip;
+      Lane* lane = copy.lane(id);
+      if (!lane && (step || add)) {
+        if (copy.lanes.size() >= size_t(kMaxLanesPerClip)) {
+          app_.message("Up to 8 lanes per clip");
+          return;
+        }
+        copy.lanes.push_back(Lane{id, {}});
+        lane = &copy.lanes.back();
       }
-      copy.lanes.push_back(Lane{id, {}});
-      lane = &copy.lanes.back();
-    }
-    if (lane) {
-      if (in.pressed(kB)) {
-        lane->remove_point(cursor_);
-        if (lane->points.empty()) copy.lanes.erase(copy.lanes.begin() + (lane - copy.lanes.data()));
+      const float here = lane && !lane->points.empty() ? lane->value_at(cursor_) : app_.project().track_param(app_.track(), id);
+      bool edited = false;
+      if (wipe) {
+        if (in.pressed(kB)) {
+          h.begin_group();
+          wiped_ = 0;
+        }
+        int n = 0;
+        if (lane) {
+          const size_t was = lane->points.size();
+          lane->points.erase(std::remove_if(lane->points.begin(), lane->points.end(), in_cell), lane->points.end());
+          n = int(was - lane->points.size());
+          if (lane->points.empty()) copy.lanes.erase(copy.lanes.begin() + (lane - copy.lanes.data()));
+        }
+        wiped_ += n;
+        edited = n > 0;
+        app_.message(wiped_ == 0 ? "No points here" : wiped_ == 1 ? "Removed 1 point" : "Removed " + std::to_string(wiped_) + " points");
+      } else if (add) {
+        if (std::any_of(lane->points.begin(), lane->points.end(), in_cell)) {
+          app_.message("There's a point here: Up/Down change it");
+        } else {
+          // At the end, the clip's first value, so the loop joins up; elsewhere, what plays there.
+          const float v = at_end && !lane->points.empty() ? lane->value_at(0) : here;
+          lane->set_point(cursor_, v);
+          edited = true;
+          app_.message((at_end ? "End point " : "Point ") + format_param(id, v));
+        }
       } else {
-        const float current = lane->points.empty() ? app_.project().track_param(app_.track(), id) : lane->value_at(cursor_);
-        const float next = step_track_param(app_.project().tracks[size_t(app_.track())], id, current, step, coarse, 0.02f);
-        lane->set_point(cursor_, std::max(lo, std::min(hi, next)));
+        // Up/Down: every point in the cell a step (curved settings step evenly to the ear), or a
+        // new point at the cell's start if it has none.
+        bool any = false;
+        for (LanePoint& p : lane->points)
+          if (in_cell(p)) {
+            p.value = std::max(lo, std::min(hi, step_track_param(tr, id, p.value, step, coarse, 0.02f)));
+            any = true;
+          }
+        if (!any) lane->set_point(cursor_, std::max(lo, std::min(hi, step_track_param(tr, id, here, step, coarse, 0.02f))));
+        edited = true;
       }
-      h.change_clip(copy);
-      changed = true;
+      if (edited) {
+        h.change_clip(copy);
+        changed = true;
+      }
     }
   }
   if (changed || in.pressed(~0u)) {
     keep_cursor_visible(l);
     app_.invalidate(app_.content_rect());
   }
+}
+
+void PianoRollView::clamp_cursor() {
+  const Clip* clip = app_.open_clip();
+  if (!clip || cursor_ < clip->length) return;
+  const Tick s = snap();
+  cursor_ = std::max<Tick>(0, (clip->length - 1) / s * s);
 }
 
 Tick PianoRollView::cursor_song_position() const {
@@ -855,12 +1058,9 @@ void PianoRollView::open_clip_settings() {
                       rebuild_rows();
                       keep_cursor_visible(layout());
                     }});
-  fields.push_back({"Lane", [this] { return lane_ < 0 ? std::string("Off") : lane_name(); },
-                    [this, &app](int step, bool) {
-                      // Off, Velocity, then each automatable setting.
-                      std::vector<int> options = {-1, 0};
-                      for (ParamId pid : automatable_params(app.project().tracks[size_t(app.track())]))
-                        options.push_back(int(pid));
+  fields.push_back({"Automation lane", [this] { return lane_ < 0 ? std::string("Off") : lane_name(); },
+                    [this](int step, bool) {
+                      const std::vector<int> options = lane_options(true);
                       auto it = std::find(options.begin(), options.end(), lane_);
                       int idx = it == options.end() ? 1 : int(it - options.begin());
                       lane_ = options[size_t((idx + step + int(options.size())) % int(options.size()))];
@@ -925,9 +1125,36 @@ void PianoRollView::handle_input() {
       open_settings();
       return;
     }
-    lane_input();
+    // L or R + Left/Right: the grid, as on the notes (R + Up/Down stay bigger steps).
+    if ((in.held(kL) || in.held(kR)) && (in.pressed_or_repeat(kLeft) || in.pressed_or_repeat(kRight))) {
+      const int was = snap_index_;
+      if (in.pressed_or_repeat(kLeft)) snap_index_ = std::max(0, snap_index_ - 1);
+      else snap_index_ = std::min(kNumSnaps - 1, snap_index_ + 1);
+      if (snap_index_ != was) app_.message(std::string("Grid: ") + kSnaps[snap_index_].name);
+      if (cursor_ < clip->length) cursor_ = cursor_ / snap() * snap();
+      keep_cursor_visible(layout());
+      app_.invalidate(app_.content_rect());
+      return;
+    }
+    // Y + Left/Right: the previous or next setting, without the Clip panel.
+    if (in.held(kY)) {
+      const int dir = in.pressed_or_repeat(kRight) ? 1 : in.pressed_or_repeat(kLeft) ? -1 : 0;
+      if (dir) {
+        end_take();
+        const std::vector<int> options = lane_options(false);
+        auto it = std::find(options.begin(), options.end(), lane_);
+        const int idx = it == options.end() ? 0 : int(it - options.begin());
+        lane_ = options[size_t((idx + dir + int(options.size())) % int(options.size()))];
+        if (lane_ == 0) clamp_cursor();  // velocity has no end line
+        app_.message("Automation lane: " + lane_name());
+        app_.invalidate(app_.content_rect());
+      }
+      return;
+    }
+    lane_input(motion_record());
     return;
   }
+  end_take();
   const bool lr = in.held(kL) || in.held(kR);
   if (lr && !in.held(kA) && !in.held(kB) && !in.held(kY)) {
     bool used = false;
@@ -1173,6 +1400,11 @@ void PianoRollView::handle_input() {
 }
 
 void PianoRollView::tick() {
+  // A take ends when playing stops, or a panel opens over the roll.
+  if (take_.on) {
+    Tick ct;
+    if (!lane_focus_ || app_.inspector_open() || !play_tick(ct)) end_take();
+  }
   const Layout l = layout();
   int x = -1;
   const Placement* pl = app_.open_placement();
@@ -1195,9 +1427,12 @@ void PianoRollView::tick() {
 
 std::vector<Hint> PianoRollView::hints() const {
   const InputTracker& in = app_.input();
-  if (lane_focus_ && lane_ >= 0)
-    return {{"Left/Right", "move"}, {"Up/Down", lane_ == 0 ? "velocity" : "value"}, {"B", lane_ == 0 ? "reset" : "remove point"},
-            {"Select+Up", "notes"}};
+  if (lane_focus_ && lane_ > 0 && app_.engine().playing())
+    return {{"Hold right stick", "record"}, {"Up/Down", "value"}, {"B", "remove"}, {"Y+Left/Right", "lane"}};
+  if (lane_focus_ && lane_ > 0)
+    return {{"A", "add point"}, {"Up/Down", "value"}, {"B", "remove"}, {"Y+Left/Right", "lane"}, {"Select+Up", "notes"}};
+  if (lane_focus_ && lane_ == 0)
+    return {{"Left/Right", "move"}, {"Up/Down", "velocity"}, {"B", "reset"}, {"Y+Left/Right", "lane"}, {"Select+Up", "notes"}};
   if (in.held(kA)) return {{"Left/Right", "length"}, {"L+Left/Right", "fine"}, {"Up/Down", "pitch"}, {"R+Up/Down", "octave"}};
   if (in.held(kB)) return {{"D-pad", "move"}, {"L+Left/Right", "fine"}, {"R+Up/Down", "octave"}, {"release", "delete"}};
   if (in.held(kY)) return {{"D-pad", "select area"}, {"A", "select all"}, {"release", "toggle note"}};
@@ -1390,10 +1625,12 @@ void PianoRollView::draw(Canvas& c) {
   c.vline(l.keys.right() - 1, content.y, l.keys.bottom(), th.grid_bar);
   draw_shadow(c, l.keys.right(), l.grid.y, l.grid.h, int(app_.u(6)), false, th.shadow_strength * 3 / 4);
 
-  // Cursor: viewfinder corners around the cell (grey while the lane below has the focus).
+  // Cursor: viewfinder corners around the cell (grey while the lane below has the focus; none
+  // while the lane's cursor is on the clip's end line, past the last cell).
   {
     const int r = row_of(cursor_pitch_) - top_row_;
-    if (r >= 0 && r < visible_rows) {
+    const Clip* open = app_.open_clip();
+    if (r >= 0 && r < visible_rows && !(open && cursor_ >= open->length)) {
       const int gap = std::max(1, int(app_.u(1)));
       Rect cur{tick_x(l, cursor_) + 1, l.grid.y + r * l.row_h + gap, l.cell_w - 1, l.row_h - 2 * gap};
       const Rect saved = c.clip();
@@ -1421,13 +1658,37 @@ void PianoRollView::draw_lane(Canvas& c, const Layout& l, const Clip& clip) {
   c.fill(l.lane_label, lane_focus_ ? th.chip : th.panel);
   c.fill(r, th.header);
   c.fill(Rect{l.lane_label.x, r.y, r.right() - l.lane_label.x, std::max(1, int(app_.u(1)))}, th.text);
-  // The lane's name, spaced out if it fits, else tight, else shortened.
-  const Font& f = Font::get(FontFace::CondensedSemiBold, app_.u(12));
+  // The lane's name, spaced out if it fits, else tight, else on two lines (at a space), at the
+  // largest size from 12 points down to 9 at which it fits (the column is narrow beside piano
+  // keys); only at 9 is it shortened.
   const float room = l.lane_label.w - app_.u(10);
-  std::string name = caps(lane_name());
-  const float sp = f.measure(name.c_str(), app_.u(kCapsSpacing)) <= room ? app_.u(kCapsSpacing) : 0;
-  while (name.size() > 1 && f.measure(name.c_str(), sp) > room) name.pop_back();
-  c.text(f, l.lane_label.x + app_.u(8), l.lane_label.y + int(app_.u(18)), name.c_str(), lane_focus_ ? th.text : th.text_secondary, sp);
+  const std::string full = caps(lane_name());
+  const Font* fp = nullptr;
+  float sp = 0;
+  std::vector<std::string> lines;
+  for (float pt : {12.0f, 11.0f, 10.0f, 9.0f}) {
+    const Font& f = Font::get(FontFace::CondensedSemiBold, app_.u(pt));
+    fp = &f;
+    sp = f.measure(full.c_str(), app_.u(kCapsSpacing)) <= room ? app_.u(kCapsSpacing) : 0;
+    lines = {full};
+    if (f.measure(full.c_str(), sp) > room) {
+      size_t cut = std::string::npos;  // the most words that fit on the first line
+      for (size_t at = full.find(' '); at != std::string::npos; at = full.find(' ', at + 1))
+        if (f.measure(full.substr(0, at).c_str(), sp) <= room) cut = at;
+      if (cut != std::string::npos) lines = {full.substr(0, cut), full.substr(cut + 1)};
+    }
+    bool fits = true;
+    for (const std::string& ln : lines) fits = fits && f.measure(ln.c_str(), sp) <= room;
+    if (fits) break;
+  }
+  const Font& f = *fp;
+  for (std::string& ln : lines)
+    while (ln.size() > 1 && f.measure(ln.c_str(), sp) > room) ln.pop_back();
+  const int name_line = int(app_.u(15));
+  for (size_t i = 0; i < lines.size(); ++i)
+    c.text(f, l.lane_label.x + app_.u(8), l.lane_label.y + int(app_.u(18)) + int(i) * name_line, lines[i].c_str(),
+           lane_focus_ ? th.text : th.text_secondary, sp);
+  const int value_y = l.lane_label.y + int(app_.u(34)) + int(lines.size() - 1) * name_line;
   // Under it, the value at the cursor: the lane's, else the track's own.
   if (lane_ > 0) {
     const Track& tr = app_.project().tracks[size_t(app_.track())];
@@ -1436,7 +1697,11 @@ void PianoRollView::draw_lane(Canvas& c, const Layout& l, const Clip& clip) {
     const Font& vf = Font::get(FontFace::Regular, app_.u(11));
     std::string text = format_track_param(tr, ParamId(lane_), v);
     while (text.size() > 1 && vf.measure(text.c_str()) > room) text.pop_back();
-    c.text(vf, l.lane_label.x + app_.u(8), l.lane_label.y + int(app_.u(34)), text.c_str(), th.text_secondary);
+    c.text(vf, l.lane_label.x + app_.u(8), value_y, text.c_str(), th.text_secondary);
+  }
+  if (take_.on) {  // recording
+    const Font& rf = Font::get(FontFace::CondensedSemiBold, app_.u(11));
+    c.text(rf, l.lane_label.x + app_.u(8), l.lane_label.bottom() - int(app_.u(8)), "REC", th.warning, app_.u(kCapsSpacing));
   }
   const Rect plot = Rect{r.x, r.y + int(app_.u(6)), r.w, r.h - int(app_.u(10))};
   float lo, hi;
@@ -1488,7 +1753,12 @@ void PianoRollView::draw_lane(Canvas& c, const Layout& l, const Clip& clip) {
   // The cursor's column, when the lane has focus.
   if (lane_focus_) {
     const int x = tick_x(l, cursor_);
-    draw_brackets(c, Rect{x + 1, r.y + int(app_.u(5)), l.cell_w - 1, r.h - int(app_.u(10))}, th.text, app_.u(1));
+    if (cursor_ >= clip.length) {  // on the end line: narrow, astride it
+      const int w = int(app_.u(10));
+      draw_brackets(c, Rect{x - w / 2, r.y + int(app_.u(5)), w, r.h - int(app_.u(10))}, th.text, app_.u(1));
+    } else {
+      draw_brackets(c, Rect{x + 1, r.y + int(app_.u(5)), l.cell_w - 1, r.h - int(app_.u(10))}, th.text, app_.u(1));
+    }
   }
 }
 
@@ -1629,6 +1899,7 @@ void PianoRollView::pointer_tap(const Layout& l, const Gesture& g) {
 }
 
 void PianoRollView::let_go() {
+  end_take();
   if (key_held_ >= 0 && key_track_ >= 0 && key_track_ < int(app_.project().tracks.size()))
     app_.engine().live_note(key_track_, uint8_t(key_held_), 0);
   key_held_ = key_track_ = -1;
@@ -1676,6 +1947,7 @@ void PianoRollView::pointer(const Gesture& g) {
       }
       if (lane_focus_) {
         lane_focus_ = false;
+        clamp_cursor();
         app_.invalidate(content);
       }
       if (l.keys.contains(g.x, g.y)) {  // a key: its note, while held, as a MIDI keyboard's (playing or not)

@@ -254,8 +254,8 @@ uint32_t SndstationPlatform::read_buttons() {
       {sp::East, kA},      {sp::South, kB},     {sp::North, kX},       {sp::West, kY},
       {sp::L1, kL},        {sp::R1, kR},        {sp::L2, kL2},         {sp::R2, kR2},
       {sp::Start, kStart}, {sp::Select, kSelect}, {sp::Menu, kMenu},
-      // Not every unit has a Menu (FN) key; a stick click stands in for it.
-      {sp::L3, kMenu},     {sp::R3, kMenu},
+      // Not every unit has a Menu (FN) key; the left stick's click stands in for it.
+      {sp::L3, kMenu},     {sp::R3, kR3},
   };
   uint32_t b = 0;
   for (const auto& m : map)

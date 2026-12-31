@@ -85,8 +85,13 @@ PadMap pad(int a, int b, int x, int y, int l, int r, int l2, int r2, int select,
   m.select = select; m.start = start; m.menu = menu;
   return m;
 }
+PadMap with_sticks(PadMap m) {  // axes 0 to 3 and R3 17, as KNULLI's es_input.cfg has them for the Brick Pro
+  for (int i = 0; i < 4; ++i) m.axis[i] = i;
+  m.r3 = 17;
+  return m;
+}
 const KnownPad kPadMaps[] = {
-    {"TRIMUI Brick Pro Controller", pad(6, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15)},
+    {"TRIMUI Brick Pro Controller", with_sticks(pad(6, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15))},
     {"TRIMUI Brick Controller", pad(5, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14)},
 };
 
@@ -112,7 +117,7 @@ const KeyBinding kKeys[] = {
     {SDLK_x, kA},         {SDLK_z, kB},           {SDLK_s, kX},        {SDLK_a, kY},
     {SDLK_q, kL},         {SDLK_w, kR},           {SDLK_1, kL2},       {SDLK_2, kR2},
     {SDLK_RETURN, kStart}, {SDLK_SPACE, kStart},  {SDLK_TAB, kSelect}, {SDLK_RSHIFT, kSelect},
-    {SDLK_ESCAPE, kMenu},
+    {SDLK_ESCAPE, kMenu},  {SDLK_e, kR3},
     // The keypad's arrows. Safari reports the Mac's arrow keys as keypad keys (macOS flags them
     // that way), and SDL's web port passes that on.
     {SDLK_KP_8, kUp},     {SDLK_KP_2, kDown},     {SDLK_KP_4, kLeft},  {SDLK_KP_6, kRight},
@@ -367,11 +372,18 @@ bool Sdl2Platform::pad_map_from_frontend(const char* joystick_name) {
           {"l2", &PadMap::l2},         {"r2", &PadMap::r2},         {"select", &PadMap::select},
           {"start", &PadMap::start},   {"hotkey", &PadMap::menu},   {"up", &PadMap::up},
           {"down", &PadMap::down},     {"left", &PadMap::left},     {"right", &PadMap::right},
+          {"r3", &PadMap::r3},
       };
       int found = 0;
       for (size_t in = s.find("<input ", at); in != std::string::npos && in < end; in = s.find("<input ", in + 1)) {
-        if (xml_attr(s, in, "type") != "button") continue;  // hats and axes: the d-pad reads the hat
         const std::string name = xml_attr(s, in, "name");
+        if (xml_attr(s, in, "type") == "axis") {  // the sticks (the d-pad reads the hat)
+          const char* sticks[] = {"joystick1left", "joystick1up", "joystick2left", "joystick2up"};
+          for (int i = 0; i < 4; ++i)
+            if (name == sticks[i]) m.axis[i] = std::atoi(xml_attr(s, in, "id").c_str());
+          continue;
+        }
+        if (xml_attr(s, in, "type") != "button") continue;
         for (const auto& n : names)
           if (name == n.name) {
             m.*n.field = std::atoi(xml_attr(s, in, "id").c_str());
@@ -410,7 +422,7 @@ uint32_t Sdl2Platform::read_pad() const {
         {SDL_CONTROLLER_BUTTON_START, kStart},      {SDL_CONTROLLER_BUTTON_BACK, kSelect},
         {SDL_CONTROLLER_BUTTON_GUIDE, kMenu},
         // Not every handheld has a Menu (guide) button; a stick click stands in for it.
-        {SDL_CONTROLLER_BUTTON_LEFTSTICK, kMenu},   {SDL_CONTROLLER_BUTTON_RIGHTSTICK, kMenu},
+        {SDL_CONTROLLER_BUTTON_LEFTSTICK, kMenu},   {SDL_CONTROLLER_BUTTON_RIGHTSTICK, kR3},
     };
     for (const auto& m : map)
       if (SDL_GameControllerGetButton(controller_, m.sdl)) b |= m.button;
@@ -435,18 +447,25 @@ uint32_t Sdl2Platform::read_pad() const {
     btn(m.l, kL); btn(m.r, kR); btn(m.l2, kL2); btn(m.r2, kR2);
     btn(m.select, kSelect); btn(m.start, kStart); btn(m.menu, kMenu);
     btn(m.up, kUp); btn(m.down, kDown); btn(m.left, kLeft); btn(m.right, kRight);
+    btn(m.r3, kR3);
   }
   return b;
 }
 
 void Sdl2Platform::read_sticks(float* out) {
   for (int i = 0; i < 4; ++i) out[i] = 0;
-  if (!controller_) return;
+  // A game controller's sticks, or a mapped joystick's axes (the known maps and KNULLI's).
+  const bool mapped = !controller_ && joystick_ && has_pad_map_;
+  if (!controller_ && !mapped) return;
   static const SDL_GameControllerAxis axes[4] = {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
                                                  SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY};
   const float dead = 0.3f;  // sticks on handhelds rest a little off centre
   for (int i = 0; i < 4; ++i) {
-    float v = float(SDL_GameControllerGetAxis(controller_, axes[i])) / 32767.0f;
+    int raw = 0;
+    if (controller_) raw = SDL_GameControllerGetAxis(controller_, axes[i]);
+    else if (pad_map_.axis[i] >= 0 && pad_map_.axis[i] < SDL_JoystickNumAxes(joystick_))
+      raw = SDL_JoystickGetAxis(joystick_, pad_map_.axis[i]);
+    float v = float(raw) / 32767.0f;
     if (i % 2) v = -v;  // up is positive
     const float a = std::fabs(v);
     out[i] = a <= dead ? 0.0f : std::copysign(std::min(1.0f, (a - dead) / (1 - dead)), v);

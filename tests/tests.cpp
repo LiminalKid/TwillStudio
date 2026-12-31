@@ -1814,6 +1814,35 @@ void test_automation_lane() {
   CHECK(lane.value_at(-10) == 0 && lane.value_at(99 * Q) == 1);
 }
 
+// Motion recording's live value: while set, it's the track's value for the setting, over its lane,
+// from the next grid block, with no new snapshot; cleared, the lane plays again.
+void test_engine_live_param() {
+  std::string err;
+  std::vector<uint8_t> w = sine_wav(48000, 2, 2.0f);
+  SamplerFixture f(twill::decode_sample(w.data(), w.size(), "s", err));
+  f.p.clips[0].notes = {note_at(0, 60, 4 * Q)};
+  twill::Lane lane;  // silent all through
+  lane.param = twill::kParamLevel;
+  lane.set_point(0, 0);
+  f.p.clips[0].lanes = {lane};
+  twill::Engine e(16);
+  e.submit(twill::build_snapshot(f.p, 16, 1, [&](const std::string&) { return f.sample.get(); }));
+  e.play();
+  auto peak = [&](int frames) {
+    std::vector<float> out(size_t(frames) * 2);
+    for (int pos = 0; pos < frames; pos += 256) e.render(&out[size_t(pos) * 2], std::min(256, frames - pos));
+    float pk = 0;
+    for (int i = frames / 2; i < frames; ++i) pk = std::max(pk, std::fabs(out[size_t(2 * i)]));
+    return pk;
+  };
+  const float lane_only = peak(12000);
+  e.set_live_param(0, twill::kParamLevel, 1);
+  const float live = peak(12000);
+  e.clear_live_param();
+  const float after = peak(12000);
+  CHECK_MSG(lane_only < 0.01f && live > 0.25f && after < 0.01f, "lane %.3f, live %.3f, after %.3f", lane_only, live, after);
+}
+
 void test_send_effects() {
   // A 10 ms burst. Sent to the delay at 1/4 (120 BPM: 24000 samples), it echoes there.
   auto click = std::make_shared<twill::SampleData>();
@@ -2808,6 +2837,234 @@ void test_ui_randomize() {
   ui.tap(twill::kB);
   CHECK(ui.clip().notes == before);
   CHECK(ui.app.history().can_undo() == could_undo);
+}
+
+// The lane strip: Y + Left/Right step through what it shows, without the Clip panel: Velocity, the
+// settings the clip already has lanes for, then the rest; never Off. The panel's row has the name
+// "Automation lane" and the same order, after Off.
+void test_ui_lane_switch() {
+  UiDriver ui;
+  ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
+  CHECK(ui.app.open_clip() != nullptr);
+  if (!ui.app.open_clip()) return;
+  const std::vector<twill::ParamId> all = twill::automatable_params(ui.app.project().tracks[size_t(ui.app.track())]);
+  CHECK(all.size() >= 3);
+  if (all.size() < 3) return;
+  // A lane for the third setting: it comes straight after Velocity.
+  twill::Clip c = ui.clip();
+  twill::Lane l;
+  l.param = all[2];
+  l.set_point(0, ui.app.project().track_param(ui.app.track(), all[2]));
+  c.lanes.push_back(l);
+  ui.app.history().change_clip(c);
+  ui.tap(twill::kDown, twill::kSelect);  // the lane strip, on Velocity
+  const twill::Track& tr = ui.app.project().tracks[size_t(ui.app.track())];
+  const twill::Tick cursor = ui.app.roll().cursor();
+  ui.tap(twill::kRight, twill::kY);
+  CHECK_MSG(ui.app.message_text() == "Automation lane: " + twill::param_name(tr, all[2]), "%s", ui.app.message_text().c_str());
+  CHECK(ui.app.roll().cursor() == cursor);  // the cursor stays
+  ui.tap(twill::kRight, twill::kY);
+  CHECK(ui.app.message_text() == "Automation lane: " + twill::param_name(tr, all[0]));
+  ui.tap(twill::kLeft, twill::kY, 2);
+  CHECK(ui.app.message_text() == "Automation lane: Velocity");
+  ui.tap(twill::kLeft, twill::kY);  // round to the last setting, not Off
+  CHECK(ui.app.message_text() != "Automation lane: Off");
+  ui.app.roll().open_clip_settings();
+  CHECK(ui.go_to_row("Automation lane"));
+}
+
+// Editing a lane by hand: the cursor is a cell and acts on every point in it; A adds a point at the
+// value playing there; one stop past the last cell is the clip's end line, where A matches the
+// clip's first value; B removes the cell's points, and held, wipes cell after cell as one undo.
+void test_ui_lane_edit() {
+  UiDriver ui;
+  ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
+  CHECK(ui.app.open_clip() != nullptr);
+  if (!ui.app.open_clip()) return;
+  const uint32_t cid = ui.clip().id;
+  const twill::ParamId id = twill::automatable_params(ui.app.project().tracks[size_t(ui.app.track())]).front();
+  ui.tap(twill::kDown, twill::kSelect);  // the lane strip, on Velocity
+  ui.tap(twill::kRight, twill::kY);       // the first setting
+  auto lane = [&]() { return ui.app.project().find_clip(cid)->lane(id); };
+  const twill::Clip before = ui.clip();
+  const twill::Tick len = before.length, s = ui.app.roll().snap();
+  while (ui.app.roll().cursor() > 0) ui.tap(twill::kLeft);
+
+  // A at the start: a point at what plays there (the track's setting), nothing heard changes.
+  ui.tap(twill::kA);
+  CHECK(lane() && lane()->points.size() == 1);
+  const float first = lane() ? lane()->points[0].value : 0;
+  CHECK(std::fabs(first - ui.app.project().track_param(ui.app.track(), id)) < 1e-6f);
+  ui.tap(twill::kA);  // already one there
+  CHECK(lane() && lane()->points.size() == 1);
+  // Two cells on, Up: a new point a step higher.
+  ui.tap(twill::kRight, 0, 2);
+  ui.tap(twill::kUp, 0, 3);
+  CHECK(lane() && lane()->points.size() == 2 && lane()->points[1].tick == 2 * s && lane()->points[1].value > first);
+  // To the end: the last cell, then the end line; A there matches the first point.
+  for (int i = 0; i < 200 && ui.app.roll().cursor() < len; ++i) ui.tap(twill::kRight);
+  CHECK(ui.app.roll().cursor() == len);
+  ui.tap(twill::kRight);
+  CHECK(ui.app.roll().cursor() == len);  // no further
+  ui.tap(twill::kA);
+  CHECK(lane() && lane()->points.back().tick == len && std::fabs(lane()->points.back().value - first) < 1e-6f);
+  CHECK_MSG(ui.app.message_text().rfind("End point ", 0) == 0, "%s", ui.app.message_text().c_str());
+  ui.tap(twill::kLeft);
+  CHECK(ui.app.roll().cursor() == (len - 1) / s * s);
+  // Leaving the lane strip takes the cursor off the end line.
+  ui.tap(twill::kRight);
+  ui.tap(twill::kUp, twill::kSelect);
+  CHECK(ui.app.roll().cursor() < len);
+  ui.tap(twill::kDown, twill::kSelect);
+
+  // Points between grid lines (as recording writes them): Up moves them all, B removes them all.
+  twill::Clip c = ui.clip();
+  twill::Lane* ln = c.lane(id);
+  CHECK(ln != nullptr);
+  if (!ln) return;
+  const twill::Tick cell = 4 * s;
+  ln->set_point(cell + s / 4, 0.2f);
+  ln->set_point(cell + s / 2, 0.3f);
+  ln->set_point(cell + 3 * s / 4, 0.4f);
+  ui.app.history().change_clip(c);
+  while (ui.app.roll().cursor() > cell) ui.tap(twill::kLeft);
+  while (ui.app.roll().cursor() < cell) ui.tap(twill::kRight);
+  const size_t n = lane()->points.size();
+  ui.tap(twill::kUp);
+  CHECK(lane()->points.size() == n);  // moved, none added
+  int moved = 0;
+  for (const twill::LanePoint& p : lane()->points)
+    if (p.tick > cell && p.tick < cell + s) moved += p.value > 0.2f + 0.1f * float(moved) + 1e-4f;
+  CHECK_MSG(moved == 3, "%d", moved);
+  ui.tap(twill::kB);
+  CHECK(lane()->points.size() == n - 3);
+  CHECK_MSG(ui.app.message_text() == "Removed 3 points", "%s", ui.app.message_text().c_str());
+  ui.app.history().undo();
+  CHECK(lane()->points.size() == n);
+
+  // B held, moving left to the start: every point on the way, one undo.
+  const twill::Clip full = ui.clip();
+  ui.step(twill::kB);
+  for (int i = 0; i < 4; ++i) {
+    ui.step(twill::kB | twill::kLeft);
+    ui.step(twill::kB);
+  }
+  ui.step(0);
+  CHECK(ui.app.roll().cursor() == 0);
+  CHECK(lane() && lane()->points.size() == 1 && lane()->points[0].tick == len);  // just the end point
+  ui.app.history().undo();
+  CHECK(ui.clip() == full);
+
+  // L + Left/Right: the grid, here as on the notes.
+  ui.tap(twill::kRight, twill::kL);
+  CHECK(ui.app.roll().snap() < s);
+  CHECK(ui.app.message_text().rfind("Grid: ", 0) == 0);
+  (void)before;
+}
+
+// Motion recording: in the lane strip while playing, R3 held plays the lane's setting live at the
+// right stick's height and writes it at the play position, thinned when let go; each hold is one
+// undo step. Up/Down only ever change the point at the cursor. A take past the loop's end carries
+// on from its start.
+void test_ui_motion_record() {
+  UiDriver ui;
+  ui.audio = true;
+  ui.tap(twill::kRight, twill::kSelect);  // to the piano roll
+  CHECK(ui.app.open_clip() != nullptr);
+  if (!ui.app.open_clip()) return;
+  const uint32_t cid = ui.clip().id;
+  ui.app.roll().open_clip_settings();
+  CHECK(ui.go_to_row("Automation lane"));
+  ui.tap(twill::kRight);  // Velocity -> the first setting
+  const std::string name = ui.app.inspector_fields()[size_t(ui.app.inspector_selection())].value();
+  CHECK_MSG(name != "Velocity" && name != "Off", "%s", name.c_str());
+  ui.tap(twill::kB);
+  ui.tap(twill::kDown, twill::kSelect);  // the lane strip
+  const twill::Clip before = ui.clip();
+  const twill::ParamId id = twill::automatable_params(ui.app.project().tracks[size_t(ui.app.track())]).front();
+  auto lane = [&]() { return ui.app.project().find_clip(cid)->lane(id); };
+
+  float lo = 0, hi = 1;
+  if (const twill::ParamInfo* info = twill::param_info(id)) lo = info->min, hi = info->max;
+
+  // Stopped: Up changes the point at the cursor; R3 says to press Start.
+  ui.tap(twill::kUp);
+  CHECK(lane() && lane()->points.size() == 1);
+  ui.app.history().undo();
+  CHECK(ui.clip() == before);
+  ui.tap(twill::kR3);
+  CHECK_MSG(ui.app.message_text() == "Press Start to record", "%s", ui.app.message_text().c_str());
+  CHECK(ui.clip() == before);
+
+  // Playing: Up still changes just the point at the cursor (no recording), and so does the stick
+  // without R3 (nothing at all).
+  ui.tap(twill::kStart);
+  CHECK(ui.app.engine().playing());
+  for (int i = 0; i < 20; ++i) ui.step(twill::kUp);
+  ui.step(0);
+  CHECK(lane() && lane()->points.size() == 1);
+  ui.app.history().undo();
+  CHECK(ui.clip() == before);
+  ui.platform.set_sticks(0, 0, 0, 1);
+  for (int i = 0; i < 20; ++i) ui.step(0);
+  ui.platform.set_sticks(0, 0, 0, 0);
+  ui.step(0);
+  CHECK(ui.clip() == before);
+
+  // R3 held, the right stick all the way up: the top of the range, from the first point.
+  ui.platform.set_sticks(0, 0, 0, 1);
+  for (int i = 0; i < 30; ++i) ui.step(twill::kR3);
+  CHECK_MSG(ui.app.message_text().rfind(name, 0) == 0, "%s", ui.app.message_text().c_str());
+  CHECK(lane() && lane()->points.size() >= 3);  // written as it goes, before letting go
+  ui.step(0);
+  ui.platform.set_sticks(0, 0, 0, 0);
+  CHECK(lane() != nullptr);
+  if (lane()) {
+    const std::vector<twill::LanePoint>& pts = lane()->points;
+    CHECK_MSG(pts.size() >= 1 && pts.size() <= 2, "%zu points after thinning", pts.size());
+    for (const twill::LanePoint& p : pts) CHECK_MSG(std::fabs(p.value - hi) < 0.01f * (hi - lo), "%g", p.value);
+  }
+  ui.app.history().undo();
+  CHECK(ui.clip() == before);
+
+  // A sweep from the bottom to the top: rising points, from the bottom of the range.
+  for (int i = 0; i <= 40; ++i) {
+    ui.platform.set_sticks(0, 0, 0, -1 + i / 20.0f);
+    ui.step(twill::kR3);
+  }
+  ui.step(0);
+  ui.platform.set_sticks(0, 0, 0, 0);
+  if (lane()) {
+    const std::vector<twill::LanePoint>& pts = lane()->points;
+    CHECK_MSG(pts.size() >= 2 && pts.size() <= 6, "%zu points after thinning", pts.size());
+    CHECK(std::fabs(pts.front().value - lo) < 0.06f * (hi - lo));
+    CHECK(std::fabs(pts.back().value - hi) < 0.06f * (hi - lo));
+    for (size_t i = 1; i < pts.size(); ++i) CHECK(pts[i].tick > pts[i - 1].tick && pts[i].value >= pts[i - 1].value);
+  }
+  ui.app.history().undo();
+  CHECK(ui.clip() == before);
+
+  // R3 held with the stick centred: the middle.
+  for (int i = 0; i < 10; ++i) ui.step(twill::kR3);
+  ui.step(0);
+  CHECK(lane() && !lane()->points.empty() && std::fabs(lane()->points.back().value - (lo + hi) / 2) < 0.02f * (hi - lo));
+  ui.app.history().undo();
+
+  // A short loop: a take longer than it wraps round to the loop's start.
+  ui.tap(twill::kStart);  // stop
+  twill::Clip short_loop = ui.clip();
+  short_loop.length = twill::kTicksPerQuarter;  // half a second at 120
+  ui.app.history().change_clip(short_loop);
+  ui.tap(twill::kStart);
+  ui.platform.set_sticks(0, 0, 0, 1);
+  for (int i = 0; i < 50; ++i) ui.step(twill::kR3);
+  ui.step(0);
+  ui.platform.set_sticks(0, 0, 0, 0);
+  CHECK(lane() && lane()->points.size() >= 1);
+  if (lane())
+    for (const twill::LanePoint& p : lane()->points) CHECK(p.tick >= 0 && p.tick < short_loop.length);
+  ui.tap(twill::kStart);
+  CHECK(!ui.app.engine().playing());
 }
 
 // Analog sticks in the roll: up / down change the velocity (left stick by 8, right by 1), left /
@@ -5051,7 +5308,7 @@ void test_ui_lane_velocity_and_automation() {
   ui.tap(twill::kRight);            // an empty cell, so X opens the clip panel
   ui.tap(twill::kX);
   CHECK(ui.app.inspector_open());
-  CHECK(ui.go_to_row("Lane"));
+  CHECK(ui.go_to_row("Automation lane"));
   ui.tap(twill::kRight);   // Velocity -> Harmonics
   ui.tap(twill::kRight);   // -> Timbre
   ui.tap(twill::kX);
@@ -8033,6 +8290,10 @@ int main(int argc, char** argv) {
       {"midi_file_write", test_midi_file_write},
       {"ui_midi_clip_replace_export", test_ui_midi_clip_replace_export},
       {"ui_panel_more_arrows", test_ui_panel_more_arrows},
+      {"ui_motion_record", test_ui_motion_record},
+      {"ui_lane_switch", test_ui_lane_switch},
+      {"ui_lane_edit", test_ui_lane_edit},
+      {"engine_live_param", test_engine_live_param},
       {"reverb_types", test_reverb_types},
       {"delay_width", test_delay_width},
       {"worker_threads_same_output", test_worker_threads_same_output},
